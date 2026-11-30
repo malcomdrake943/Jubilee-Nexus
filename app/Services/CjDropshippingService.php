@@ -2,11 +2,13 @@
 
 namespace App\Services;
 
+use App\Models\CjImportBatch;
 use App\Models\DeliveryOption;
 use App\Models\Order;
 use App\Models\Setting;
 use App\Models\StoreProduct;
 use Carbon\Carbon;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
@@ -18,6 +20,12 @@ use RuntimeException;
 class CjDropshippingService
 {
     private const CACHE_TOKEN_KEY = 'cj_access_token';
+
+    private const MIN_REQUEST_INTERVAL_MICROSECONDS = 1_150_000;
+
+    private const MAX_RATE_LIMIT_RETRIES = 3;
+
+    private static float $lastRequestAtMicro = 0.0;
 
     public function getBaseUrl(): string
     {
@@ -179,7 +187,7 @@ class CjDropshippingService
             'categoryId' => $categoryId,
         ], fn ($v) => $v !== null);
 
-        $response = $this->authorizedClient()->get('/product/listV2', $query);
+        $response = $this->authorizedRequest('get', '/product/listV2', $query);
         $data = $this->unwrapResponse($response->json(), 'Catalog search failed');
 
         return $data['content'][0]['productList']
@@ -188,22 +196,51 @@ class CjDropshippingService
     }
 
     /**
+     * Fetch a single page + pagination metadata from the merchant's CJ "My Products" list.
+     *
+     * @return array{items: array<int, array<string, mixed>>, total_records: int, total_pages: int, page: int, page_size: int}
+     */
+    public function getMyProductsPage(string $keyword = '', int $page = 1, int $size = 100): array
+    {
+        $pageNum = max(1, $page);
+        $pageSize = min(100, max(1, $size));
+
+        $query = array_filter([
+            'pageNum'  => $pageNum,
+            'pageSize' => $pageSize,
+            'keyword'  => $keyword !== '' ? $keyword : null,
+        ], fn ($v) => $v !== null);
+
+        $response = $this->authorizedRequest('get', '/product/myProduct/query', $query);
+        $data = $this->unwrapResponse($response->json(), 'Fetching CJ My Products failed');
+
+        $items = $data['content']
+            ?? $data['list']
+            ?? (is_array($data) && array_is_list($data) ? $data : []);
+
+        if (! is_array($items)) {
+            $items = [];
+        }
+
+        $totalRecords = (int) ($data['totalRecords'] ?? $data['total'] ?? count($items));
+        $resolvedSize = max(1, (int) ($data['pageSize'] ?? $pageSize));
+        $totalPages = (int) ($data['totalPages'] ?? ($totalRecords > 0 ? (int) ceil($totalRecords / $resolvedSize) : 0));
+
+        return [
+            'items'         => array_values($items),
+            'total_records' => $totalRecords,
+            'total_pages'   => $totalPages,
+            'page'          => (int) ($data['pageNumber'] ?? $data['pageNum'] ?? $pageNum),
+            'page_size'     => $resolvedSize,
+        ];
+    }
+
+    /**
      * Fetch products added to the merchant's CJ "My Products" list.
      */
     public function getMyProducts(string $keyword = '', int $page = 1, int $size = 20): array
     {
-        $query = array_filter([
-            'pageNum'  => max(1, $page),
-            'pageSize' => min(100, max(1, $size)),
-            'keyword'  => $keyword !== '' ? $keyword : null,
-        ], fn ($v) => $v !== null);
-
-        $response = $this->authorizedClient()->get('/product/myProduct/query', $query);
-        $data = $this->unwrapResponse($response->json(), 'Fetching CJ My Products failed');
-
-        return $data['content']
-            ?? $data['list']
-            ?? (is_array($data) ? $data : []);
+        return $this->getMyProductsPage($keyword, $page, $size)['items'];
     }
 
     /**
@@ -211,7 +248,7 @@ class CjDropshippingService
      */
     public function getProductByPid(string $pid): ?array
     {
-        $response = $this->authorizedClient()->get('/product/query', [
+        $response = $this->authorizedRequest('get', '/product/query', [
             'pid' => $pid,
         ]);
 
@@ -225,6 +262,33 @@ class CjDropshippingService
      */
     public function importProductByPid(string $pid, ?float $markupPercent = null): StoreProduct
     {
+        return $this->importProductByPidWithResult(
+            $pid,
+            $markupPercent,
+            CjImportBatch::MODE_UPDATE_PRESERVE
+        )['product'];
+    }
+
+    /**
+     * Import or update a CJdropshipping product with duplicate handling & custom-price preservation.
+     *
+     * @return array{action: 'imported'|'updated'|'skipped', product: StoreProduct}
+     */
+    public function importProductByPidWithResult(
+        string $pid,
+        ?float $markupPercent = null,
+        string $duplicateMode = CjImportBatch::MODE_UPDATE_PRESERVE
+    ): array {
+        $pid = trim($pid);
+        $existing = StoreProduct::where('cj_pid', $pid)->first();
+
+        if ($existing && $duplicateMode === CjImportBatch::MODE_SKIP) {
+            return [
+                'action'  => 'skipped',
+                'product' => $existing,
+            ];
+        }
+
         $raw = $this->getProductByPid($pid);
         if (! $raw) {
             throw new RuntimeException("CJ product {$pid} returned empty data.");
@@ -234,16 +298,26 @@ class CjDropshippingService
         $images = $this->extractImageUrls($raw['productImage'] ?? null, $raw['productImageSet'] ?? []);
         $mainImage = $images[0] ?? null;
 
+        $existingVariantsByVid = collect($existing?->variants ?? [])
+            ->filter(fn ($v) => is_array($v) && filled($v['vid'] ?? null))
+            ->keyBy('vid');
+
         $variants = [];
         foreach ((array) ($raw['variants'] ?? []) as $variant) {
+            $vid = $variant['vid'] ?? null;
             $variantSellPrice = $this->parseNumericPrice($variant['variantSellPrice'] ?? $raw['sellPrice'] ?? 0);
+            $existingVariant = filled($vid) ? $existingVariantsByVid->get($vid) : null;
+            $preservedRetail = is_array($existingVariant) && isset($existingVariant['retail_price'])
+                ? round((float) $existingVariant['retail_price'], 2)
+                : StoreProduct::calculateRetailPrice($variantSellPrice, $markupPercent);
+
             $variants[] = [
-                'vid'           => $variant['vid'] ?? null,
+                'vid'           => $vid,
                 'sku'           => $variant['variantSku'] ?? null,
                 'name'          => $variant['variantNameEn'] ?? $variant['variantKey'] ?? 'Standard',
                 'key'           => $variant['variantKey'] ?? ($variant['variantNameEn'] ?? 'Default'),
                 'cj_price'      => $variantSellPrice,
-                'retail_price'  => StoreProduct::calculateRetailPrice($variantSellPrice, $markupPercent),
+                'retail_price'  => $preservedRetail,
                 'weight_grams'  => $this->parseWeightGrams($variant['variantWeight'] ?? $raw['productWeight'] ?? 500),
                 'image'         => $variant['variantImage'] ?? $mainImage,
             ];
@@ -252,30 +326,43 @@ class CjDropshippingService
         $baseCost = $this->parseNumericPrice($raw['sellPrice'] ?? ($variants[0]['cj_price'] ?? 0));
         $primaryVid = $variants[0]['vid'] ?? ($raw['vid'] ?? null);
         $weightGrams = $this->parseWeightGrams($raw['productWeight'] ?? ($variants[0]['weight_grams'] ?? 500));
+        $rawStock = $raw['stock'] ?? $raw['storageNum'] ?? $raw['warehouseInventoryNum'] ?? null;
 
-        $existing = StoreProduct::where('cj_pid', $pid)->first();
-        $slug = $existing?->slug ?: $this->generateUniqueSlug($name);
+        $attributes = [
+            'cj_vid'              => $primaryVid,
+            'sku'                 => $raw['productSku'] ?? ($variants[0]['sku'] ?? null),
+            'name'                => $name,
+            'slug'                => $existing?->slug ?: $this->generateUniqueSlug($name),
+            'category_name'       => $raw['categoryName'] ?? ($existing?->category_name ?: 'General'),
+            'cj_category_id'      => $raw['categoryId'] ?? $existing?->cj_category_id,
+            'description'         => $raw['description'] ?? $existing?->description,
+            'image_url'           => $mainImage ?: $existing?->image_url,
+            'gallery_images'      => ! empty($images) ? $images : ($existing?->gallery_images ?? []),
+            'variants'            => ! empty($variants) ? $variants : ($existing?->variants ?? []),
+            'cj_cost_price'       => $baseCost,
+            'retail_price'        => $existing ? (float) $existing->retail_price : StoreProduct::calculateRetailPrice($baseCost, $markupPercent),
+            'weight_grams'        => $weightGrams,
+            'source_country_code' => $existing?->source_country_code ?: 'CN',
+            'stock'               => is_numeric($rawStock) ? max(0, (int) $rawStock) : ($existing ? $existing->stock : 100),
+            'is_active'           => $existing ? $existing->is_active : true,
+        ];
 
-        return StoreProduct::updateOrCreate(
-            ['cj_pid' => $pid],
-            [
-                'cj_vid'              => $primaryVid,
-                'sku'                 => $raw['productSku'] ?? ($variants[0]['sku'] ?? null),
-                'name'                => $name,
-                'slug'                => $slug,
-                'category_name'       => $raw['categoryName'] ?? 'General',
-                'cj_category_id'      => $raw['categoryId'] ?? null,
-                'description'         => $raw['description'] ?? null,
-                'image_url'           => $mainImage,
-                'gallery_images'      => $images,
-                'variants'            => $variants,
-                'cj_cost_price'       => $baseCost,
-                'retail_price'        => StoreProduct::calculateRetailPrice($baseCost, $markupPercent),
-                'weight_grams'        => $weightGrams,
-                'source_country_code' => 'CN',
-                'is_active'           => true,
-            ]
-        );
+        $wasExisting = $existing !== null;
+
+        try {
+            $product = StoreProduct::updateOrCreate(['cj_pid' => $pid], $attributes);
+        } catch (UniqueConstraintViolationException) {
+            $existingConcurrent = StoreProduct::where('cj_pid', $pid)->firstOrFail();
+            unset($attributes['slug']);
+            $existingConcurrent->update($attributes);
+            $product = $existingConcurrent->fresh();
+            $wasExisting = true;
+        }
+
+        return [
+            'action'  => $wasExisting ? 'updated' : 'imported',
+            'product' => $product,
+        ];
     }
 
     /**
@@ -329,7 +416,7 @@ class CjDropshippingService
 
         if ($this->isConfigured() && ! empty($filteredPayload)) {
             try {
-                $response = $this->authorizedClient()->post('/logistic/freightCalculate', [
+                $response = $this->authorizedRequest('post', '/logistic/freightCalculate', [
                     'startCountryCode' => strtoupper($startCountryCode),
                     'endCountryCode'   => $countryCode,
                     'products'         => $filteredPayload,
@@ -422,6 +509,38 @@ class CjDropshippingService
         }
 
         return $options;
+    }
+
+    /**
+     * Fast local shipping options for initial cart page render without a blocking external CJ API call.
+     *
+     * @param  array<int, array{product: StoreProduct, vid: ?string, quantity: int, subtotal: float}>  $hydratedCartItems
+     * @return array<int, array{logisticName: string, logisticPrice: float, logisticAging: string}>
+     */
+    public function estimateLocalCartShippingOptions(array $hydratedCartItems): array
+    {
+        $customTotal = 0.0;
+        $hasNonCustomItem = false;
+
+        foreach ($hydratedCartItems as $item) {
+            /** @var StoreProduct $product */
+            $product = $item['product'];
+            if ($product->custom_shipping_price !== null) {
+                $customTotal += max(0, (float) $product->custom_shipping_price);
+            } else {
+                $hasNonCustomItem = true;
+            }
+        }
+
+        $fallback = $this->fallbackDeliveryOptions();
+
+        return collect($fallback)
+            ->map(fn ($opt) => [
+                'logisticName'  => $opt['logisticName'],
+                'logisticPrice' => round(($hasNonCustomItem ? (float) $opt['logisticPrice'] : 0.0) + $customTotal, 2),
+                'logisticAging' => $opt['logisticAging'],
+            ])
+            ->all();
     }
 
     /**
@@ -557,7 +676,7 @@ class CjDropshippingService
         ];
 
         try {
-            $createResponse = $this->authorizedClient()->post('/shopping/order/createOrderV2', $payload);
+            $createResponse = $this->authorizedRequest('post', '/shopping/order/createOrderV2', $payload);
             $createData = $this->unwrapResponse($createResponse->json(), 'CJ order creation failed');
 
             $cjOrderId = is_string($createData)
@@ -619,12 +738,12 @@ class CjDropshippingService
         }
 
         try {
-            $confirmResp = $this->authorizedClient()->patch('/shopping/order/confirmOrder', [
+            $confirmResp = $this->authorizedRequest('patch', '/shopping/order/confirmOrder', [
                 'orderId' => $order->cj_order_id,
             ]);
             $this->unwrapResponse($confirmResp->json(), 'CJ order confirmation failed');
 
-            $payResp = $this->authorizedClient()->post('/shopping/pay/payBalance', [
+            $payResp = $this->authorizedRequest('post', '/shopping/pay/payBalance', [
                 'orderId' => $order->cj_order_id,
             ]);
             $this->unwrapResponse($payResp->json(), 'CJ Wallet balance payment failed');
@@ -661,7 +780,7 @@ class CjDropshippingService
      */
     public function getTracking(string $trackNumber): ?array
     {
-        $response = $this->authorizedClient()->get('/logistic/trackInfo', [
+        $response = $this->authorizedRequest('get', '/logistic/trackInfo', [
             'trackNumber' => $trackNumber,
         ]);
 
@@ -675,7 +794,7 @@ class CjDropshippingService
      */
     public function registerWebhooks(string $callbackUrl): array
     {
-        $response = $this->authorizedClient()->post('/webhook/set', [
+        $response = $this->authorizedRequest('post', '/webhook/set', [
             'product'   => ['type' => 'ENABLE', 'callbackUrls' => [$callbackUrl]],
             'stock'     => ['type' => 'ENABLE', 'callbackUrls' => [$callbackUrl]],
             'order'     => ['type' => 'ENABLE', 'callbackUrls' => [$callbackUrl]],
@@ -736,6 +855,78 @@ class CjDropshippingService
             ->withHeaders([
                 'CJ-Access-Token' => $this->getAccessToken(),
             ]);
+    }
+
+    /**
+     * Execute an authorized CJ API request with 1-QPS pacing and automatic rate-limit retries.
+     */
+    private function authorizedRequest(string $method, string $uri, array $payload = []): \Illuminate\Http\Client\Response
+    {
+        $attempt = 0;
+
+        while (true) {
+            $this->throttleRequests();
+
+            $response = $this->authorizedClient()->{$method}($uri, $payload);
+
+            if (! app()->runningUnitTests()) {
+                $this->recordLastRequestTimestamp();
+            }
+
+            if (! $this->isRateLimitedResponse($response) || $attempt >= self::MAX_RATE_LIMIT_RETRIES) {
+                return $response;
+            }
+
+            $attempt++;
+            if (! app()->runningUnitTests()) {
+                sleep(2 * $attempt);
+                $this->recordLastRequestTimestamp();
+            }
+        }
+    }
+
+    private function throttleRequests(): void
+    {
+        if (app()->runningUnitTests()) {
+            return;
+        }
+
+        $now = microtime(true) * 1_000_000;
+        $sharedLast = (float) Cache::store('file')->get('cj_api_last_request_micro', 0.0);
+        $lastRequest = max(self::$lastRequestAtMicro, $sharedLast);
+
+        if ($lastRequest > 0.0) {
+            $elapsed = $now - $lastRequest;
+            if ($elapsed < self::MIN_REQUEST_INTERVAL_MICROSECONDS) {
+                usleep((int) (self::MIN_REQUEST_INTERVAL_MICROSECONDS - $elapsed));
+            }
+        }
+
+        $this->recordLastRequestTimestamp();
+    }
+
+    private function recordLastRequestTimestamp(): void
+    {
+        $now = microtime(true) * 1_000_000;
+        self::$lastRequestAtMicro = $now;
+        Cache::store('file')->put('cj_api_last_request_micro', $now, 60);
+    }
+
+    private function isRateLimitedResponse(\Illuminate\Http\Client\Response $response): bool
+    {
+        if ($response->status() === 429) {
+            return true;
+        }
+
+        $json = $response->json();
+        if (! is_array($json)) {
+            return false;
+        }
+
+        $code = (int) ($json['code'] ?? 0);
+        $message = strtolower((string) ($json['message'] ?? ''));
+
+        return $code === 1600200 || str_contains($message, 'too many requests');
     }
 
     private function persistTokenPayload(array $data): string

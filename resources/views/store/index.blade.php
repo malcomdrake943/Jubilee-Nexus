@@ -134,7 +134,8 @@
                         </div>
 
                         <button type="button"
-                            @click="add({{ $product->id }}, {{ json_encode($product->cj_vid) }})"
+                            data-vid="{{ $product->cj_vid }}"
+                            @click="add({{ $product->id }}, $el.dataset.vid)"
                             :disabled="addingId === {{ $product->id }}"
                             class="btn-primary w-full text-white text-xs font-bold px-4 py-2.5 rounded-xl flex items-center justify-center gap-1.5 disabled:opacity-60">
                             <span x-text="addingId === {{ $product->id }} ? 'Adding...' : (addedId === {{ $product->id }} ? '✓ Added to Cart' : '🛒 Add to Cart')"></span>

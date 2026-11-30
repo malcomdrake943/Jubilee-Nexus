@@ -179,6 +179,12 @@ class StoreProductResource extends Resource
                     ->label('Tax %')
                     ->formatStateUsing(fn ($state) => $state !== null ? rtrim(rtrim((string) $state, '0'), '.') . '%' : 'Global')
                     ->toggleable(),
+                Tables\Columns\TextColumn::make('stock')
+                    ->label('Stock')
+                    ->badge()
+                    ->color(fn ($state) => (int) $state > 10 ? 'success' : ((int) $state > 0 ? 'warning' : 'danger'))
+                    ->sortable()
+                    ->toggleable(),
                 Tables\Columns\IconColumn::make('is_featured')
                     ->label('Featured')
                     ->boolean(),
@@ -189,6 +195,21 @@ class StoreProductResource extends Resource
                     ->label('CJ PID')
                     ->searchable()
                     ->toggleable(isToggledHiddenByDefault: true),
+            ])
+            ->filters([
+                Tables\Filters\TernaryFilter::make('is_active')
+                    ->label('Active in Store'),
+                Tables\Filters\TernaryFilter::make('is_featured')
+                    ->label('Featured'),
+                Tables\Filters\SelectFilter::make('category_name')
+                    ->label('Category')
+                    ->options(fn () => StoreProduct::query()
+                        ->whereNotNull('category_name')
+                        ->where('category_name', '!=', '')
+                        ->distinct()
+                        ->orderBy('category_name')
+                        ->pluck('category_name', 'category_name')
+                        ->all()),
             ])
             ->actions([
                 Tables\Actions\Action::make('update_prices')

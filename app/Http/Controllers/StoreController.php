@@ -96,7 +96,7 @@ class StoreController extends Controller
         $subtotal = round(collect($hydrated)->sum('subtotal'), 2);
         $taxAmount = ! empty($hydrated) ? $this->cjService->calculateCartTaxAmount($hydrated) : 0.0;
         $shippingOptions = ! empty($hydrated)
-            ? $this->cjService->calculateCartShippingOptions($hydrated, 'United States')
+            ? $this->cjService->estimateLocalCartShippingOptions($hydrated)
             : [];
 
         $supportPhone = Setting::get('mobile_money_phone')

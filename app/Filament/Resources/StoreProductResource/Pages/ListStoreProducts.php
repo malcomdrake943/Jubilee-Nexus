@@ -3,6 +3,9 @@
 namespace App\Filament\Resources\StoreProductResource\Pages;
 
 use App\Filament\Resources\StoreProductResource;
+use App\Filament\Resources\StoreProductResource\Widgets\CjImportProgressWidget;
+use App\Jobs\StartCjMyProductsImportJob;
+use App\Models\CjImportBatch;
 use App\Services\CjDropshippingService;
 use Filament\Actions;
 use Filament\Forms;
@@ -12,6 +15,13 @@ use Filament\Resources\Pages\ListRecords;
 class ListStoreProducts extends ListRecords
 {
     protected static string $resource = StoreProductResource::class;
+
+    protected function getHeaderWidgets(): array
+    {
+        return [
+            CjImportProgressWidget::class,
+        ];
+    }
 
     protected function getHeaderActions(): array
     {
@@ -57,40 +67,60 @@ class ListStoreProducts extends ListRecords
                 ->icon('heroicon-o-arrow-path')
                 ->color('success')
                 ->form([
-                    Forms\Components\TextInput::make('keyword')
-                        ->label('Filter Keyword (optional)')
-                        ->placeholder('Leave empty to import up to 20 items'),
+                    Forms\Components\Radio::make('duplicate_mode')
+                        ->label('When a product already exists in your Store (same CJ PID)')
+                        ->options([
+                            CjImportBatch::MODE_SKIP            => 'Skip already imported (fastest — avoids duplicates & saves API calls)',
+                            CjImportBatch::MODE_UPDATE_PRESERVE => 'Update existing (refresh CJ cost/stock/variants, preserve custom prices)',
+                        ])
+                        ->default(CjImportBatch::MODE_SKIP)
+                        ->required(),
+                    Forms\Components\TextInput::make('max_items')
+                        ->label('Max Products to Import')
+                        ->numeric()
+                        ->minValue(1)
+                        ->maxValue(5000)
+                        ->default(500)
+                        ->nullable()
+                        ->helperText('Enter 100, 500, 1000, etc., or leave blank to sync all items in CJ My Products.'),
                     Forms\Components\TextInput::make('markup_percent')
-                        ->label('Retail Markup (%)')
+                        ->label('Retail Markup (%) for New Products')
                         ->numeric()
                         ->default(fn (CjDropshippingService $cj) => $cj->getDefaultMarkupPercent())
                         ->required(),
                 ])
-                ->action(function (array $data, CjDropshippingService $cjService): void {
-                    try {
-                        $items = $cjService->getMyProducts((string) ($data['keyword'] ?? ''), 1, 20);
-                        $count = 0;
-
-                        foreach ($items as $item) {
-                            $pid = $item['productId'] ?? $item['pid'] ?? null;
-                            if ($pid) {
-                                $cjService->importProductByPid((string) $pid, (float) $data['markup_percent']);
-                                $count++;
-                            }
-                        }
-
+                ->action(function (array $data): void {
+                    if (CjImportBatch::whereIn('status', CjImportBatch::ACTIVE_STATUSES)->exists()) {
                         Notification::make()
-                            ->title('Sync Complete')
-                            ->body("Imported/updated {$count} products from CJ My Products.")
-                            ->success()
+                            ->title('CJ Import Already Running')
+                            ->body('Wait for the current bulk import to finish or cancel it before starting another.')
+                            ->warning()
                             ->send();
-                    } catch (\Throwable $e) {
-                        Notification::make()
-                            ->title('CJ Sync Failed')
-                            ->body($e->getMessage())
-                            ->danger()
-                            ->send();
+
+                        return;
                     }
+
+                    $maxItems = isset($data['max_items']) && $data['max_items'] !== '' && $data['max_items'] !== null
+                        ? max(1, (int) $data['max_items'])
+                        : null;
+
+                    $batch = CjImportBatch::create([
+                        'user_id'        => auth()->id(),
+                        'status'         => 'queued',
+                        'keyword'        => null,
+                        'markup_percent' => (float) ($data['markup_percent'] ?? 25),
+                        'duplicate_mode' => $data['duplicate_mode'] ?? CjImportBatch::MODE_SKIP,
+                        'max_items'      => $maxItems,
+                    ]);
+
+                    StartCjMyProductsImportJob::dispatch($batch->id);
+                    $this->dispatch('cj-import-started');
+
+                    Notification::make()
+                        ->title('Bulk CJ Import Queued')
+                        ->body('Background sync started. Track live progress in the bar above.')
+                        ->success()
+                        ->send();
                 }),
 
             Actions\CreateAction::make(),

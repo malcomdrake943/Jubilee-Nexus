@@ -6,6 +6,10 @@ use App\Filament\Pages\ManageCjSettings;
 use App\Filament\Resources\StoreProductResource\Pages\CreateStoreProduct;
 use App\Filament\Resources\StoreProductResource\Pages\EditStoreProduct;
 use App\Filament\Resources\StoreProductResource\Pages\ListStoreProducts;
+use App\Filament\Resources\StoreProductResource\Widgets\CjImportProgressWidget;
+use App\Jobs\ImportCjProductChunkJob;
+use App\Jobs\StartCjMyProductsImportJob;
+use App\Models\CjImportBatch;
 use App\Models\DeliveryOption;
 use App\Models\Order;
 use App\Models\Setting;
@@ -16,6 +20,7 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Notification;
+use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Number;
 use Livewire\Livewire;
 use Tests\TestCase;
@@ -747,5 +752,292 @@ class CjStoreIntegrationTest extends TestCase
             ->assertSee($orders[0]->order_number)
             ->assertSee($orders[1]->order_number)
             ->assertSee('$94.40');
+    }
+
+    public function test_cj_sync_my_products_retries_on_too_many_requests_and_imports_all_items(): void
+    {
+        $superAdmin = User::factory()->create(['role' => 'superadmin']);
+        $this->actingAs($superAdmin);
+
+        Setting::set('cj_api_key', 'CJUser@api@ratelimit');
+
+        Http::fake([
+            '*/authentication/getAccessToken' => Http::response([
+                'code'   => 200,
+                'result' => true,
+                'data'   => [
+                    'accessToken'           => 'cj-token-rl',
+                    'accessTokenExpiryDate' => now()->addDays(15)->toIso8601String(),
+                ],
+            ], 200),
+            '*/product/myProduct/query*' => Http::response([
+                'code'   => 200,
+                'result' => true,
+                'data'   => [
+                    'content' => [
+                        ['pid' => 'RL-PID-1'],
+                        ['pid' => 'RL-PID-2'],
+                        ['pid' => 'RL-PID-3'],
+                    ],
+                ],
+            ], 200),
+            '*/product/query*RL-PID-1*' => Http::response([
+                'code'   => 200,
+                'result' => true,
+                'data'   => ['pid' => 'RL-PID-1', 'productNameEn' => 'CJ Item One', 'sellPrice' => 10.00],
+            ], 200),
+            '*/product/query*RL-PID-2*' => Http::sequence()
+                ->push(['code' => 1600200, 'result' => false, 'message' => 'Too many requests'], 429)
+                ->push([
+                    'code'   => 200,
+                    'result' => true,
+                    'data'   => ['pid' => 'RL-PID-2', 'productNameEn' => 'CJ Item Two', 'sellPrice' => 12.00],
+                ], 200),
+            '*/product/query*RL-PID-3*' => Http::sequence()
+                ->push(['code' => 1600200, 'result' => false, 'message' => 'Too many requests'], 200)
+                ->push([
+                    'code'   => 200,
+                    'result' => true,
+                    'data'   => ['pid' => 'RL-PID-3', 'productNameEn' => 'CJ Item Three', 'sellPrice' => 15.00],
+                ], 200),
+        ]);
+
+        Livewire::test(ListStoreProducts::class)
+            ->callAction('sync_my_products', data: [
+                'markup_percent' => 25,
+            ])
+            ->assertHasNoActionErrors();
+
+        $this->assertDatabaseHas('store_products', ['cj_pid' => 'RL-PID-1', 'name' => 'CJ Item One']);
+        $this->assertDatabaseHas('store_products', ['cj_pid' => 'RL-PID-2', 'name' => 'CJ Item Two']);
+        $this->assertDatabaseHas('store_products', ['cj_pid' => 'RL-PID-3', 'name' => 'CJ Item Three']);
+
+        $batch = CjImportBatch::latest('id')->first();
+        $this->assertNotNull($batch);
+        $this->assertSame('completed', $batch->status);
+        $this->assertSame(3, $batch->imported_count);
+        $this->assertSame(100, $batch->progressPercent());
+    }
+
+    public function test_bulk_cj_import_paginates_skips_existing_duplicates_and_tracks_widget_progress(): void
+    {
+        $superAdmin = User::factory()->create(['role' => 'superadmin']);
+        $this->actingAs($superAdmin);
+
+        Setting::set('cj_api_key', 'CJUser@api@bulkskip');
+
+        StoreProduct::create([
+            'cj_pid'        => 'DUP-PID-1',
+            'cj_vid'        => 'DUP-VID-1',
+            'name'          => 'Already Imported Product',
+            'cj_cost_price' => 10.00,
+            'retail_price'  => 99.99,
+            'is_active'     => true,
+        ]);
+
+        Http::fake([
+            '*/authentication/getAccessToken' => Http::response([
+                'code'   => 200,
+                'result' => true,
+                'data'   => [
+                    'accessToken'           => 'cj-token-bulk',
+                    'accessTokenExpiryDate' => now()->addDays(15)->toIso8601String(),
+                ],
+            ], 200),
+            '*/product/myProduct/query*' => function ($request) {
+                $page = (int) ($request->data()['pageNum'] ?? 1);
+                if ($page === 1) {
+                    return Http::response([
+                        'code'   => 200,
+                        'result' => true,
+                        'data'   => [
+                            'pageNumber'   => 1,
+                            'pageSize'     => 2,
+                            'totalRecords' => 4,
+                            'totalPages'   => 2,
+                            'content'      => [
+                                ['pid' => 'DUP-PID-1'],
+                                ['pid' => 'NEW-PID-1'],
+                            ],
+                        ],
+                    ], 200);
+                }
+
+                return Http::response([
+                    'code'   => 200,
+                    'result' => true,
+                    'data'   => [
+                        'pageNumber'   => 2,
+                        'pageSize'     => 2,
+                        'totalRecords' => 4,
+                        'totalPages'   => 2,
+                        'content'      => [
+                            ['pid' => 'NEW-PID-1'], // duplicate across page boundary
+                            ['pid' => 'NEW-PID-2'],
+                        ],
+                    ],
+                ], 200);
+            },
+            '*/product/query*NEW-PID-1*' => Http::response([
+                'code'   => 200,
+                'result' => true,
+                'data'   => ['pid' => 'NEW-PID-1', 'productNameEn' => 'Bulk Gadget Alpha', 'sellPrice' => 10.00],
+            ], 200),
+            '*/product/query*NEW-PID-2*' => Http::response([
+                'code'   => 200,
+                'result' => true,
+                'data'   => ['pid' => 'NEW-PID-2', 'productNameEn' => 'Bulk Gadget Beta', 'sellPrice' => 20.00],
+            ], 200),
+        ]);
+
+        Livewire::test(ListStoreProducts::class)
+            ->callAction('sync_my_products', data: [
+                'duplicate_mode' => CjImportBatch::MODE_SKIP,
+                'max_items'      => 500,
+                'markup_percent' => 50,
+            ])
+            ->assertHasNoActionErrors();
+
+        $this->assertSame(3, StoreProduct::count());
+        $this->assertSame(1, StoreProduct::where('cj_pid', 'DUP-PID-1')->count());
+        $this->assertSame(1, StoreProduct::where('cj_pid', 'NEW-PID-1')->count());
+        $this->assertSame(1, StoreProduct::where('cj_pid', 'NEW-PID-2')->count());
+        $this->assertEquals(99.99, (float) StoreProduct::where('cj_pid', 'DUP-PID-1')->first()->retail_price);
+
+        Http::assertNotSent(fn ($req) => str_contains($req->url(), 'DUP-PID-1'));
+
+        $batch = CjImportBatch::latest('id')->first();
+        $this->assertSame('completed', $batch->status);
+        $this->assertSame(3, $batch->total_products);
+        $this->assertSame(3, $batch->processed_count);
+        $this->assertSame(2, $batch->imported_count);
+        $this->assertSame(1, $batch->skipped_count);
+        $this->assertSame(0, $batch->failed_count);
+        $this->assertSame(100, $batch->progressPercent());
+
+        Livewire::test(CjImportProgressWidget::class)
+            ->assertSee('3 / 3 (100%)')
+            ->assertSee('Completed')
+            ->call('dismissBatch')
+            ->assertDontSee('3 / 3 (100%)');
+    }
+
+    public function test_bulk_cj_reimport_update_mode_preserves_custom_prices_and_active_status(): void
+    {
+        $superAdmin = User::factory()->create(['role' => 'superadmin']);
+        $this->actingAs($superAdmin);
+
+        Setting::set('cj_api_key', 'CJUser@api@bulkupdate');
+
+        $existing = StoreProduct::create([
+            'cj_pid'                => 'UPD-PID-1',
+            'cj_vid'                => 'UPD-VID-1',
+            'name'                  => 'Old Product Name',
+            'cj_cost_price'         => 10.00,
+            'retail_price'          => 88.88,
+            'custom_shipping_price' => 7.50,
+            'tax_percent'           => 6.00,
+            'is_active'             => false,
+            'variants'              => [
+                ['vid' => 'UPD-VID-1', 'name' => 'Black', 'cj_price' => 10.00, 'retail_price' => 95.00, 'weight_grams' => 250],
+            ],
+        ]);
+
+        Http::fake([
+            '*/authentication/getAccessToken' => Http::response([
+                'code'   => 200,
+                'result' => true,
+                'data'   => [
+                    'accessToken'           => 'cj-token-update',
+                    'accessTokenExpiryDate' => now()->addDays(15)->toIso8601String(),
+                ],
+            ], 200),
+            '*/product/myProduct/query*' => Http::response([
+                'code'   => 200,
+                'result' => true,
+                'data'   => [
+                    'totalRecords' => 1,
+                    'totalPages'   => 1,
+                    'content'      => [['pid' => 'UPD-PID-1']],
+                ],
+            ], 200),
+            '*/product/query*UPD-PID-1*' => Http::response([
+                'code'   => 200,
+                'result' => true,
+                'data'   => [
+                    'pid'           => 'UPD-PID-1',
+                    'productNameEn' => 'Updated Product Name From CJ',
+                    'sellPrice'     => 14.00,
+                    'storageNum'    => 42,
+                    'variants'      => [
+                        ['vid' => 'UPD-VID-1', 'variantNameEn' => 'Black', 'variantSellPrice' => 14.00],
+                        ['vid' => 'UPD-VID-2', 'variantNameEn' => 'Gold', 'variantSellPrice' => 16.00],
+                    ],
+                ],
+            ], 200),
+        ]);
+
+        Livewire::test(ListStoreProducts::class)
+            ->callAction('sync_my_products', data: [
+                'duplicate_mode' => CjImportBatch::MODE_UPDATE_PRESERVE,
+                'max_items'      => 100,
+                'markup_percent' => 50,
+            ])
+            ->assertHasNoActionErrors();
+
+        $this->assertSame(1, StoreProduct::where('cj_pid', 'UPD-PID-1')->count());
+
+        $existing->refresh();
+        $this->assertSame('Updated Product Name From CJ', $existing->name);
+        $this->assertEquals(14.00, (float) $existing->cj_cost_price);
+        $this->assertSame(42, $existing->stock);
+        // Custom prices and active status preserved
+        $this->assertEquals(88.88, (float) $existing->retail_price);
+        $this->assertEquals(7.50, (float) $existing->custom_shipping_price);
+        $this->assertEquals(6.00, (float) $existing->tax_percent);
+        $this->assertFalse($existing->is_active);
+        // Existing variant price preserved; newly discovered variant uses markup (16 * 1.5 = 24)
+        $this->assertEquals(95.00, (float) $existing->variants[0]['retail_price']);
+        $this->assertEquals(24.00, (float) $existing->variants[1]['retail_price']);
+
+        $batch = CjImportBatch::latest('id')->first();
+        $this->assertSame('completed', $batch->status);
+        $this->assertSame(1, $batch->updated_count);
+        $this->assertSame(0, $batch->imported_count);
+    }
+
+    public function test_bulk_cj_import_queues_job_blocks_concurrent_active_batch_and_respects_cancellation(): void
+    {
+        $superAdmin = User::factory()->create(['role' => 'superadmin']);
+        $this->actingAs($superAdmin);
+
+        Queue::fake();
+
+        Livewire::test(ListStoreProducts::class)
+            ->callAction('sync_my_products', data: [
+                'duplicate_mode' => CjImportBatch::MODE_SKIP,
+                'max_items'      => 500,
+                'markup_percent' => 25,
+            ])
+            ->assertHasNoActionErrors()
+            ->callAction('sync_my_products', data: [
+                'duplicate_mode' => CjImportBatch::MODE_SKIP,
+                'max_items'      => 500,
+                'markup_percent' => 25,
+            ]);
+
+        Queue::assertPushed(StartCjMyProductsImportJob::class, 1);
+        $this->assertSame(1, CjImportBatch::count());
+
+        $batch = CjImportBatch::first();
+        Livewire::test(CjImportProgressWidget::class)
+            ->assertSee('Queued')
+            ->call('cancelBatch');
+
+        $this->assertSame('cancelled', $batch->fresh()->status);
+
+        Http::fake();
+        (new ImportCjProductChunkJob($batch->id, ['SHOULD-NOT-RUN']))->handle(app(CjDropshippingService::class));
+        Http::assertNothingSent();
     }
 }
