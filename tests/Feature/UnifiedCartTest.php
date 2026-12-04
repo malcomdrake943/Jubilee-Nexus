@@ -207,7 +207,7 @@ class UnifiedCartTest extends TestCase
             ->whereNull('cj_order_id')
             ->first();
         $this->assertNotNull($customOrder);
-        $this->assertSame('paid', $customOrder->status);
+        $this->assertSame('pending', $customOrder->status);
         $this->assertEquals(170.00, (float) $customOrder->total_charged);
         $this->assertCount(2, $customOrder->items);
 
@@ -268,7 +268,8 @@ class UnifiedCartTest extends TestCase
         $this->assertNotNull($paidStoreOrder);
         $this->assertEquals(30.00, (float) $paidStoreOrder->total_charged);
         $this->assertNotNull($quoteCustomOrder);
-        $this->assertTrue((bool) $quoteCustomOrder->requires_manual_quote);
+        $this->assertSame('oversized', $quoteCustomOrder->size_tier);
+        $this->assertTrue((bool) $quoteCustomOrder->items->first()->requires_manual_quote);
         $this->assertEquals(0.00, (float) $quoteCustomOrder->total_charged);
 
         $this->get($mixedRes->json('redirect'))
@@ -300,14 +301,15 @@ class UnifiedCartTest extends TestCase
             ],
         ])->assertOk()->assertJson(['success' => true]);
 
-        $quoteOrder = Order::where('customer_email', 'quinn@example.com')->first();
+        $quoteOrder = Order::with('items')->where('customer_email', 'quinn@example.com')->first();
         $this->assertNotNull($quoteOrder);
         $this->assertSame('under_review', $quoteOrder->status);
-        $this->assertTrue((bool) $quoteOrder->requires_manual_quote);
+        $this->assertSame('oversized', $quoteOrder->size_tier);
+        $this->assertTrue((bool) $quoteOrder->items->first()->requires_manual_quote);
         $this->assertEmpty(session('order_cart'));
 
         $this->get($quoteOnlyRes->json('redirect'))
             ->assertOk()
-            ->assertSee('Manual Quote Pending');
+            ->assertSee('Quote Request Submitted!');
     }
 }
