@@ -31,13 +31,63 @@ class ViewOrder extends ViewRecord
                 Components\TextEntry::make('customer_phone'),
             ])->columns(3),
 
-            Components\Section::make('Product')->schema([
-                Components\TextEntry::make('product_url')->url(fn ($state) => $state)->openUrlInNewTab()->columnSpan(2),
-                Components\TextEntry::make('product_name'),
-                Components\TextEntry::make('source_platform')->badge(),
-                Components\TextEntry::make('size_tier'),
-                Components\TextEntry::make('quantity'),
-            ])->columns(3),
+            Components\Section::make('Ordered Items')
+                ->schema([
+                    Components\RepeatableEntry::make('items')
+                        ->label('')
+                        ->schema([
+                            Components\TextEntry::make('platform.name')
+                                ->label('Store / Platform')
+                                ->default(fn ($record) => ucfirst($record->source_platform ?? 'other'))
+                                ->badge(),
+                            Components\TextEntry::make('product_name')
+                                ->label('Product')
+                                ->default('Custom Product')
+                                ->weight('bold'),
+                            Components\TextEntry::make('product_url')
+                                ->label('Product Link')
+                                ->url(fn ($state) => $state)
+                                ->openUrlInNewTab()
+                                ->limit(45)
+                                ->columnSpan(2),
+                            Components\TextEntry::make('quantity')
+                                ->label('Qty'),
+                            Components\TextEntry::make('estimated_product_price')
+                                ->label('Unit Price')
+                                ->formatStateUsing(fn ($state) => $state !== null ? '$' . number_format((float) $state, 2) : '-'),
+                            Components\TextEntry::make('size_tier')
+                                ->label('Size')
+                                ->badge(),
+                            Components\TextEntry::make('shipping_method')
+                                ->label('Shipping'),
+                            Components\TextEntry::make('product_weight')
+                                ->label('Weight')
+                                ->formatStateUsing(fn ($state) => $state ? "{$state} kg" : '-'),
+                            Components\TextEntry::make('service_fee')
+                                ->label('Service Fee')
+                                ->formatStateUsing(fn ($state) => $state !== null ? '$' . number_format((float) $state, 2) : '-'),
+                            Components\TextEntry::make('size_handling_fee')
+                                ->label('Handling Fee')
+                                ->formatStateUsing(fn ($state) => $state !== null ? '$' . number_format((float) $state, 2) : '-'),
+                            Components\TextEntry::make('item_total')
+                                ->label('Item Total')
+                                ->formatStateUsing(fn ($state, $record) => $record->requires_manual_quote ? 'Manual Quote' : ($state !== null ? '$' . number_format((float) $state, 2) : '-'))
+                                ->weight('bold'),
+                        ])
+                        ->columns(4)
+                        ->columnSpanFull(),
+                ])
+                ->visible(fn ($record) => $record->items->isNotEmpty()),
+
+            Components\Section::make('Product')
+                ->visible(fn ($record) => ! $record->items()->exists())
+                ->schema([
+                    Components\TextEntry::make('product_url')->url(fn ($state) => $state)->openUrlInNewTab()->columnSpan(2),
+                    Components\TextEntry::make('product_name'),
+                    Components\TextEntry::make('source_platform')->badge(),
+                    Components\TextEntry::make('size_tier'),
+                    Components\TextEntry::make('quantity'),
+                ])->columns(3),
 
             Components\Section::make('Pricing')->schema([
                 Components\TextEntry::make('estimated_product_price')

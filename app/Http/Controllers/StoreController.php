@@ -8,7 +8,9 @@ use App\Models\Payment;
 use App\Models\Setting;
 use App\Models\StoreProduct;
 use App\Notifications\OrderConfirmedNotification;
+use App\Notifications\OrderNeedsManualQuoteNotification;
 use App\Services\CjDropshippingService;
+use App\Services\UnifiedCartService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
@@ -21,7 +23,8 @@ use Stripe\Stripe;
 class StoreController extends Controller
 {
     public function __construct(
-        private readonly CjDropshippingService $cjService
+        private readonly CjDropshippingService $cjService,
+        private readonly UnifiedCartService $unifiedCart,
     ) {
         Stripe::setApiKey(config('cashier.secret'));
     }
@@ -92,22 +95,25 @@ class StoreController extends Controller
 
     public function cart(): View
     {
-        $hydrated = $this->hydrateCart();
-        $subtotal = round(collect($hydrated)->sum('subtotal'), 2);
-        $taxAmount = ! empty($hydrated) ? $this->cjService->calculateCartTaxAmount($hydrated) : 0.0;
-        $shippingOptions = ! empty($hydrated)
-            ? $this->cjService->estimateLocalCartShippingOptions($hydrated)
+        $hydratedStore = $this->unifiedCart->hydrateStoreItems();
+        $storeSubtotal = round(collect($hydratedStore)->sum('subtotal'), 2);
+        $storeTax = ! empty($hydratedStore) ? $this->cjService->calculateCartTaxAmount($hydratedStore) : 0.0;
+        $shippingOptions = ! empty($hydratedStore)
+            ? $this->cjService->estimateLocalCartShippingOptions($hydratedStore)
             : [];
+        $orderCart = $this->unifiedCart->hydrateOrderItems();
 
         $supportPhone = Setting::get('mobile_money_phone')
             ?? Setting::get('support_phone')
             ?? config('app.support_phone', '+1 (800) 555-0199');
 
         return view('store.cart', [
-            'cartItems'       => $this->serializeCartItems($hydrated),
-            'subtotal'        => $subtotal,
-            'taxAmount'       => $taxAmount,
+            'cartItems'       => $this->unifiedCart->serializeStoreItems($hydratedStore),
+            'subtotal'        => $storeSubtotal,
+            'taxAmount'       => $storeTax,
             'shippingOptions' => $shippingOptions,
+            'orderItems'      => $orderCart['items'],
+            'orderSummary'    => $orderCart['summary'],
             'supportPhone'    => $supportPhone,
         ]);
     }
@@ -121,7 +127,7 @@ class StoreController extends Controller
         ]);
 
         $product = StoreProduct::where('is_active', true)->findOrFail($data['store_product_id']);
-        $variant = $this->resolveVariant($product, $data['vid'] ?? null);
+        $variant = $this->unifiedCart->resolveStoreVariant($product, $data['vid'] ?? null);
         $vid = $variant['vid'] ?? $product->cj_vid;
         $quantity = (int) ($data['quantity'] ?? 1);
 
@@ -183,15 +189,11 @@ class StoreController extends Controller
 
     public function clearCart(): JsonResponse
     {
-        session()->forget('store_cart');
+        $this->unifiedCart->clearAll();
 
-        return response()->json([
-            'success'    => true,
-            'cart_count' => 0,
-            'items'      => [],
-            'subtotal'   => 0.0,
-            'tax_amount' => 0.0,
-        ]);
+        return response()->json(array_merge([
+            'success' => true,
+        ], $this->unifiedCart->buildUnifiedPayload()));
     }
 
     public function calculateCartShipping(Request $request): JsonResponse
@@ -200,8 +202,10 @@ class StoreController extends Controller
             'country' => 'required|string|max:100',
         ]);
 
-        $hydrated = $this->hydrateCart();
-        if (empty($hydrated)) {
+        $hydrated = $this->unifiedCart->hydrateStoreItems();
+        $orderCart = $this->unifiedCart->hydrateOrderItems();
+
+        if (empty($hydrated) && empty($orderCart['items'])) {
             return response()->json([
                 'success' => false,
                 'error'   => 'Your shopping cart is empty.',
@@ -209,34 +213,32 @@ class StoreController extends Controller
         }
 
         $subtotal = round(collect($hydrated)->sum('subtotal'), 2);
-        $taxAmount = $this->cjService->calculateCartTaxAmount($hydrated);
-        $options = $this->cjService->calculateCartShippingOptions($hydrated, $data['country']);
+        $taxAmount = ! empty($hydrated) ? $this->cjService->calculateCartTaxAmount($hydrated) : 0.0;
+        $options = ! empty($hydrated) ? $this->cjService->calculateCartShippingOptions($hydrated, $data['country']) : [];
 
         return response()->json([
-            'items'            => $this->serializeCartItems($hydrated),
+            'cart_count'       => $this->unifiedCart->getTotalQuantity(),
+            'items'            => $this->unifiedCart->serializeStoreItems($hydrated),
             'subtotal'         => $subtotal,
             'tax_amount'       => $taxAmount,
             'shipping_options' => $options,
+            'order_items'      => $orderCart['items'],
+            'order_summary'    => $orderCart['summary'],
         ]);
     }
 
     public function processCartCardCheckout(Request $request): JsonResponse
     {
-        $data = $this->validateCartCheckoutRequest($request, true);
-        $hydrated = $this->hydrateCart();
-
-        if (empty($hydrated)) {
-            return response()->json([
-                'success' => false,
-                'error'   => 'Your shopping cart is empty.',
-            ], 422);
+        $resolved = $this->resolveUnifiedCartCheckout($request, true);
+        if ($resolved instanceof JsonResponse) {
+            return $resolved;
         }
 
-        $options = $this->cjService->calculateCartShippingOptions($hydrated, (string) $data['shipping_address']['country']);
-        $shippingCost = $this->matchShippingOptionCost($options, (string) $data['logistic_name'], (float) $data['shipping_cost']);
-        $subtotal = round(collect($hydrated)->sum('subtotal'), 2);
-        $taxAmount = $this->cjService->calculateCartTaxAmount($hydrated);
-        $totalCharged = round($subtotal + $shippingCost + $taxAmount, 2);
+        [$data, $hydratedStore, $orderCart, $shippingCost, $storeTax, $grandPayableTotal] = $resolved;
+
+        if ($grandPayableTotal <= 0 && ($orderCart['summary']['requires_manual_quote'] ?? false)) {
+            return $this->finalizeQuoteOnlyUnifiedCart($data, $orderCart);
+        }
 
         $stripeSecret = config('cashier.secret');
         $isMock = empty($stripeSecret)
@@ -244,19 +246,21 @@ class StoreController extends Controller
             || str_starts_with($data['payment_method_id'], 'pm_mock_');
 
         if ($isMock) {
-            return $this->finalizeCartOrder(
-                $hydrated,
+            return $this->finalizeUnifiedCartOrder(
+                $hydratedStore,
+                $orderCart,
                 $data,
                 $shippingCost,
-                $taxAmount,
-                $totalCharged,
+                $storeTax,
+                $grandPayableTotal,
                 'pi_mock_' . Str::random(16),
                 'pending',
                 'succeeded'
             );
         }
 
-        $totalCents = (int) round($totalCharged * 100);
+        $totalCents = (int) round($grandPayableTotal * 100);
+        $totalLineCount = count($hydratedStore) + count($orderCart['items']);
 
         try {
             $intent = PaymentIntent::create([
@@ -268,22 +272,23 @@ class StoreController extends Controller
                     'enabled'         => true,
                     'allow_redirects' => 'never',
                 ],
-                'description'               => 'Jubilee Direct Store Cart (' . count($hydrated) . ' items)',
+                'description'               => "Jubilee Direct Unified Cart ({$totalLineCount} items)",
                 'receipt_email'             => $data['customer_email'],
                 'metadata'                  => [
-                    'cart_item_count' => count($hydrated),
+                    'cart_item_count' => $totalLineCount,
                     'customer_name'   => $data['customer_name'],
                     'customer_email'  => $data['customer_email'],
                 ],
             ]);
 
             if ($intent->status === 'succeeded') {
-                return $this->finalizeCartOrder(
-                    $hydrated,
+                return $this->finalizeUnifiedCartOrder(
+                    $hydratedStore,
+                    $orderCart,
                     $data,
                     $shippingCost,
-                    $taxAmount,
-                    $totalCharged,
+                    $storeTax,
+                    $grandPayableTotal,
                     $intent->id,
                     'pending',
                     'succeeded'
@@ -303,33 +308,48 @@ class StoreController extends Controller
 
     public function processCartMobileMoneyCheckout(Request $request): JsonResponse
     {
-        $data = $this->validateCartCheckoutRequest($request, false);
-        $hydrated = $this->hydrateCart();
-
-        if (empty($hydrated)) {
-            return response()->json([
-                'success' => false,
-                'error'   => 'Your shopping cart is empty.',
-            ], 422);
+        $resolved = $this->resolveUnifiedCartCheckout($request, false);
+        if ($resolved instanceof JsonResponse) {
+            return $resolved;
         }
 
-        $options = $this->cjService->calculateCartShippingOptions($hydrated, (string) $data['shipping_address']['country']);
-        $shippingCost = $this->matchShippingOptionCost($options, (string) $data['logistic_name'], (float) $data['shipping_cost']);
-        $subtotal = round(collect($hydrated)->sum('subtotal'), 2);
-        $taxAmount = $this->cjService->calculateCartTaxAmount($hydrated);
-        $totalCharged = round($subtotal + $shippingCost + $taxAmount, 2);
+        [$data, $hydratedStore, $orderCart, $shippingCost, $storeTax, $grandPayableTotal] = $resolved;
 
-        return $this->finalizeCartOrder(
-            $hydrated,
+        if ($grandPayableTotal <= 0 && ($orderCart['summary']['requires_manual_quote'] ?? false)) {
+            return $this->finalizeQuoteOnlyUnifiedCart($data, $orderCart);
+        }
+
+        return $this->finalizeUnifiedCartOrder(
+            $hydratedStore,
+            $orderCart,
             $data,
             $shippingCost,
-            $taxAmount,
-            $totalCharged,
+            $storeTax,
+            $grandPayableTotal,
             'momo_' . Str::random(16),
             'pending_payment',
             'pending',
             ['payment_method' => 'mobile_money', 'cart_checkout' => true]
         );
+    }
+
+    public function processCartQuoteCheckout(Request $request): JsonResponse
+    {
+        $resolved = $this->resolveUnifiedCartCheckout($request, false);
+        if ($resolved instanceof JsonResponse) {
+            return $resolved;
+        }
+
+        [$data, $hydratedStore, $orderCart] = $resolved;
+
+        if (! empty($hydratedStore) || ! ($orderCart['summary']['requires_manual_quote'] ?? false)) {
+            return response()->json([
+                'success' => false,
+                'error'   => 'This cart contains payable items and requires payment.',
+            ], 422);
+        }
+
+        return $this->finalizeQuoteOnlyUnifiedCart($data, $orderCart);
     }
 
     public function calculateShipping(Request $request): JsonResponse
@@ -713,11 +733,11 @@ class StoreController extends Controller
         return round(max(0, $submittedCost), 2);
     }
 
-    private function validateCartCheckoutRequest(Request $request, bool $requiresPaymentMethod): array
+    private function validateCartCheckoutRequest(Request $request, bool $requiresPaymentMethod, bool $hasStoreItems = true): array
     {
         $rules = [
-            'logistic_name'                => 'required|string|max:191',
-            'shipping_cost'                => 'required|numeric|min:0|max:99999',
+            'logistic_name'                => $hasStoreItems ? 'required|string|max:191' : 'nullable|string|max:191',
+            'shipping_cost'                => $hasStoreItems ? 'required|numeric|min:0|max:99999' : 'nullable|numeric|min:0|max:99999',
             'customer_name'                => 'required|string|max:200',
             'customer_email'               => 'required|email|max:200',
             'customer_phone'               => 'required|string|max:50',
@@ -739,37 +759,110 @@ class StoreController extends Controller
     }
 
     /**
-     * @param  array<int, array<string, mixed>>  $hydratedItems
+     * @return array{0: array, 1: array, 2: array, 3: float, 4: float, 5: float}|JsonResponse
      */
-    private function finalizeCartOrder(
-        array $hydratedItems,
+    private function resolveUnifiedCartCheckout(Request $request, bool $requiresPaymentMethod): array|JsonResponse
+    {
+        $hydratedStore = $this->unifiedCart->hydrateStoreItems();
+        $orderCart = $this->unifiedCart->hydrateOrderItems();
+
+        if (empty($hydratedStore) && empty($orderCart['items'])) {
+            return response()->json([
+                'success' => false,
+                'error'   => 'Your shopping cart is empty.',
+            ], 422);
+        }
+
+        $hasStore = ! empty($hydratedStore);
+        $data = $this->validateCartCheckoutRequest($request, $requiresPaymentMethod, $hasStore);
+
+        $shippingCost = 0.0;
+        $storeTax = 0.0;
+        $storeTotal = 0.0;
+
+        if ($hasStore) {
+            $options = $this->cjService->calculateCartShippingOptions($hydratedStore, (string) $data['shipping_address']['country']);
+            $shippingCost = $this->matchShippingOptionCost(
+                $options,
+                (string) ($data['logistic_name'] ?? 'CJPacket Ordinary'),
+                (float) ($data['shipping_cost'] ?? 0)
+            );
+            $storeSubtotal = round(collect($hydratedStore)->sum('subtotal'), 2);
+            $storeTax = $this->cjService->calculateCartTaxAmount($hydratedStore);
+            $storeTotal = round($storeSubtotal + $shippingCost + $storeTax, 2);
+        }
+
+        $hasCustom = ! empty($orderCart['items']);
+        $customManualQuote = (bool) ($orderCart['summary']['requires_manual_quote'] ?? false);
+        $customPayable = ($hasCustom && ! $customManualQuote)
+            ? (float) ($orderCart['summary']['total_charged'] ?? 0)
+            : 0.0;
+
+        $grandPayableTotal = round($storeTotal + $customPayable, 2);
+
+        return [$data, $hydratedStore, $orderCart, $shippingCost, $storeTax, $grandPayableTotal];
+    }
+
+    private function finalizeQuoteOnlyUnifiedCart(array $data, array $orderCart): JsonResponse
+    {
+        $order = $this->unifiedCart->createCombinedCustomOrder(
+            $data,
+            $orderCart['items'],
+            $orderCart['summary'],
+            'under_review'
+        );
+
+        try {
+            $order->notify(new OrderNeedsManualQuoteNotification($order));
+        } catch (\Throwable $e) {
+            Log::warning('Notification failed during unified manual-quote cart order: ' . $e->getMessage());
+        }
+
+        $this->unifiedCart->clearAll();
+
+        return response()->json([
+            'success'       => true,
+            'manual_quote'  => true,
+            'order_numbers' => [$order->order_number],
+            'redirect'      => route('order.manual-quote-confirmation'),
+        ]);
+    }
+
+    /**
+     * @param  array<int, array<string, mixed>>  $hydratedStoreItems
+     * @param  array{items: array<int, array<string, mixed>>, summary: array<string, mixed>}  $orderCart
+     */
+    private function finalizeUnifiedCartOrder(
+        array $hydratedStoreItems,
+        array $orderCart,
         array $data,
         float $shippingCost,
-        float $taxAmount,
-        float $totalCharged,
+        float $storeTax,
+        float $grandPayableTotal,
         string $paymentRef,
         string $cjInitialStatus,
         string $paymentStatus,
         array $paymentMeta = []
     ): JsonResponse {
-        $totalSubtotal = round(collect($hydratedItems)->sum('subtotal'), 2);
-        $itemCount = count($hydratedItems);
+        $totalStoreSubtotal = round(collect($hydratedStoreItems)->sum('subtotal'), 2);
+        $storeCount = count($hydratedStoreItems);
         $remainingShipping = round($shippingCost, 2);
-        $remainingTax = round($taxAmount, 2);
+        $remainingTax = round($storeTax, 2);
         $orders = [];
+        $paymentIndex = 0;
 
-        foreach ($hydratedItems as $index => $item) {
+        foreach ($hydratedStoreItems as $index => $item) {
             /** @var StoreProduct $product */
             $product = $item['product'];
-            $isLast = ($index === $itemCount - 1);
+            $isLast = ($index === $storeCount - 1);
 
             if ($isLast) {
                 $itemShipping = round(max(0, $remainingShipping), 2);
                 $itemTax = round(max(0, $remainingTax), 2);
             } else {
-                $ratio = $totalSubtotal > 0 ? ($item['subtotal'] / $totalSubtotal) : (1 / $itemCount);
+                $ratio = $totalStoreSubtotal > 0 ? ($item['subtotal'] / $totalStoreSubtotal) : (1 / $storeCount);
                 $itemShipping = round($shippingCost * $ratio, 2);
-                $itemTax = round($taxAmount * $ratio, 2);
+                $itemTax = round($storeTax * $ratio, 2);
                 $remainingShipping = round($remainingShipping - $itemShipping, 2);
                 $remainingTax = round($remainingTax - $itemTax, 2);
             }
@@ -798,7 +891,7 @@ class StoreController extends Controller
 
             Payment::create([
                 'order_id'                 => $order->id,
-                'stripe_payment_intent_id' => $index === 0 ? $paymentRef : "{$paymentRef}_item_{$order->id}",
+                'stripe_payment_intent_id' => $paymentIndex === 0 ? $paymentRef : "{$paymentRef}_item_{$order->id}",
                 'type'                     => 'initial',
                 'amount'                   => $itemTotal,
                 'currency'                 => 'usd',
@@ -809,6 +902,7 @@ class StoreController extends Controller
                     'variant'       => $item['variant_name'],
                 ], $paymentMeta),
             ]);
+            $paymentIndex++;
 
             if ($this->cjService->shouldAutoFulfill() && filled($order->cj_vid)) {
                 $this->cjService->fulfillOrder($order);
@@ -817,20 +911,65 @@ class StoreController extends Controller
             $orders[] = $order;
         }
 
-        session()->forget('store_cart');
+        $customManualQuoteOrder = null;
+        if (! empty($orderCart['items'])) {
+            $isOversized = (bool) ($orderCart['summary']['requires_manual_quote'] ?? false);
+            $customStatus = $isOversized ? 'under_review' : 'pending';
 
-        if (! empty($orders)) {
+            $customOrder = $this->unifiedCart->createCombinedCustomOrder(
+                $data,
+                $orderCart['items'],
+                $orderCart['summary'],
+                $customStatus,
+                null,
+                $paymentRef
+            );
+
+            if ($isOversized) {
+                $customManualQuoteOrder = $customOrder;
+            } else {
+                Payment::create([
+                    'order_id'                 => $customOrder->id,
+                    'stripe_payment_intent_id' => $paymentIndex === 0 ? $paymentRef : "{$paymentRef}_custom_{$customOrder->id}",
+                    'type'                     => 'initial',
+                    'amount'                   => (float) $orderCart['summary']['total_charged'],
+                    'currency'                 => 'usd',
+                    'status'                   => $paymentStatus,
+                    'stripe_metadata'          => array_merge([
+                        'cart_checkout'     => true,
+                        'custom_order_cart' => true,
+                        'item_count'        => count($orderCart['items']),
+                    ], $paymentMeta),
+                ]);
+                $paymentIndex++;
+            }
+
+            $orders[] = $customOrder;
+        }
+
+        $this->unifiedCart->clearAll();
+
+        $paidOrder = collect($orders)->first(fn ($o) => $o->status !== 'under_review');
+        if ($paidOrder) {
             try {
-                $orders[0]->notify(new OrderConfirmedNotification($orders[0]));
+                $paidOrder->notify(new OrderConfirmedNotification($paidOrder));
             } catch (\Throwable $e) {
-                Log::warning('Notification failed during Store Cart order: ' . $e->getMessage());
+                Log::warning('Notification failed during Unified Cart order: ' . $e->getMessage());
+            }
+        }
+
+        if ($customManualQuoteOrder) {
+            try {
+                $customManualQuoteOrder->notify(new OrderNeedsManualQuoteNotification($customManualQuoteOrder));
+            } catch (\Throwable $e) {
+                Log::warning('Manual quote notification failed during Unified Cart order: ' . $e->getMessage());
             }
         }
 
         return response()->json([
             'success'       => true,
             'order_numbers' => collect($orders)->pluck('order_number')->all(),
-            'total_charged' => $totalCharged,
+            'total_charged' => $grandPayableTotal,
             'redirect'      => route('order.success') . '?session_id=' . $paymentRef,
         ]);
     }
@@ -840,108 +979,17 @@ class StoreController extends Controller
         return $productId . ':' . ($vid ?: 'default');
     }
 
-    private function getCartCount(): int
-    {
-        return (int) collect(session('store_cart', []))->sum('quantity');
-    }
-
-    /**
-     * @return array<int, array<string, mixed>>
-     */
-    private function hydrateCart(): array
-    {
-        $rawCart = session('store_cart', []);
-        if (! is_array($rawCart) || empty($rawCart)) {
-            return [];
-        }
-
-        $productIds = collect($rawCart)
-            ->pluck('store_product_id')
-            ->filter()
-            ->unique()
-            ->values()
-            ->all();
-
-        $products = StoreProduct::where('is_active', true)
-            ->whereIn('id', $productIds)
-            ->get()
-            ->keyBy('id');
-
-        $hydrated = [];
-        $validSessionCart = [];
-
-        foreach ($rawCart as $key => $entry) {
-            $productId = (int) ($entry['store_product_id'] ?? 0);
-            /** @var StoreProduct|null $product */
-            $product = $products->get($productId);
-            if (! $product) {
-                continue;
-            }
-
-            $requestedVid = $entry['vid'] ?? null;
-            $variant = $this->resolveVariant($product, $requestedVid);
-            [$unitPrice, $vid, $weightGrams] = $this->resolvePricingDetails($product, $requestedVid);
-            $quantity = max(1, min(100, (int) ($entry['quantity'] ?? 1)));
-
-            $validSessionCart[$key] = [
-                'store_product_id' => $product->id,
-                'vid'              => $vid,
-                'quantity'         => $quantity,
-            ];
-
-            $hydrated[] = [
-                'key'          => (string) $key,
-                'product'      => $product,
-                'product_id'   => $product->id,
-                'name'         => $product->name,
-                'slug'         => $product->slug,
-                'vid'          => $vid,
-                'variant_name' => (string) ($variant['name'] ?? $variant['key'] ?? 'Standard'),
-                'image'        => $variant['image'] ?? $product->display_image_url,
-                'unit_price'   => round($unitPrice, 2),
-                'quantity'     => $quantity,
-                'subtotal'     => round($unitPrice * $quantity, 2),
-                'weight_grams' => $weightGrams,
-                'url'          => route('store.show', $product),
-            ];
-        }
-
-        if (count($validSessionCart) !== count($rawCart)) {
-            session(['store_cart' => $validSessionCart]);
-        }
-
-        return $hydrated;
-    }
-
-    /**
-     * @param  array<int, array<string, mixed>>  $hydrated
-     * @return array<int, array<string, mixed>>
-     */
-    private function serializeCartItems(array $hydrated): array
-    {
-        return collect($hydrated)
-            ->map(function (array $item) {
-                unset($item['product'], $item['weight_grams']);
-
-                return $item;
-            })
-            ->values()
-            ->all();
-    }
-
     private function buildCartSummaryResponse(array $extra = []): JsonResponse
     {
-        $hydrated = $this->hydrateCart();
-        $subtotal = round(collect($hydrated)->sum('subtotal'), 2);
-        $taxAmount = ! empty($hydrated) ? $this->cjService->calculateCartTaxAmount($hydrated) : 0.0;
+        $payload = $this->unifiedCart->buildUnifiedPayload();
 
-        return response()->json(array_merge([
-            'success'    => true,
-            'cart_count' => $this->getCartCount(),
-            'items'      => $this->serializeCartItems($hydrated),
-            'subtotal'   => $subtotal,
-            'tax_amount' => $taxAmount,
-            'cart_url'   => route('store.cart'),
-        ], $extra));
+        return response()->json(array_merge(
+            $payload,
+            [
+                'success'  => true,
+                'cart_url' => route('store.cart'),
+            ],
+            $extra
+        ));
     }
 }

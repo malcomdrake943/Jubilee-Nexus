@@ -18,12 +18,15 @@ class TrackingController extends Controller
             'order_number' => 'required|string',
         ]);
 
-        $order = Order::where('order_number', trim($request->order_number))->first();
+        $order = Order::with('items.platform')
+            ->where('order_number', trim($request->order_number))
+            ->first();
 
         if (! $order) {
             return back()->withErrors(['order_number' => 'No order found with that order number.']);
         }
 
+        $order->loadMissing('items.platform');
         $statusHistory = $order->statusHistory()->orderBy('created_at')->get();
         $isPublic = true;
 
@@ -39,6 +42,7 @@ class TrackingController extends Controller
             abort(403, 'This tracking link has expired or is invalid.');
         }
 
+        $order->loadMissing('items.platform');
         $statusHistory = $order->statusHistory()->orderBy('created_at')->get();
 
         return view('order.track', compact('order', 'statusHistory'));

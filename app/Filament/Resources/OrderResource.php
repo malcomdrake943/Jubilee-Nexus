@@ -30,6 +30,11 @@ class OrderResource extends Resource
 
     protected static ?int $navigationSort = 1;
 
+    public static function getEloquentQuery(): Builder
+    {
+        return parent::getEloquentQuery()->withCount('items');
+    }
+
     public static function form(Form $form): Form
     {
         return $form->schema([
@@ -137,7 +142,14 @@ class OrderResource extends Resource
                     ]),
                 Tables\Columns\TextColumn::make('platform.name')
                     ->label('Platform')
+                    ->formatStateUsing(fn ($state, Order $record) => $record->items_count > 1 && ! $state ? 'Multiple Stores' : ($state ?? '-'))
                     ->sortable(),
+                Tables\Columns\TextColumn::make('items_count')
+                    ->label('Items')
+                    ->badge()
+                    ->color(fn ($state) => (int) $state > 1 ? 'warning' : 'gray')
+                    ->formatStateUsing(fn ($state) => ((int) $state ?: 1) . ' ' . (((int) $state ?: 1) === 1 ? 'item' : 'items'))
+                    ->toggleable(),
                 Tables\Columns\BadgeColumn::make('cj_order_status')
                     ->label('CJ Status')
                     ->colors([

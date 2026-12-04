@@ -9,7 +9,7 @@
     referrerpolicy="no-referrer"></script>
 
 <div class="max-w-2xl mx-auto px-4"
-    x-data="orderWizard({{ json_encode($feeRules) }}, {{ json_encode($sizeFeeRules) }}, {{ json_encode($platforms) }})"
+    x-data="orderWizard({{ json_encode($feeRules) }}, {{ json_encode($sizeFeeRules) }}, {{ json_encode($platforms) }}, {{ json_encode($orderCart) }})"
     x-init="init()" x-cloak>
 
     <!-- Hero Header -->
@@ -54,6 +54,104 @@
                 </template>
             </div>
         </template>
+    </div>
+
+    <!-- Multi-Store Order Cart Summary (Steps 1 & 2) -->
+    <div x-show="cartItems.length > 0 && step <= 2" x-transition
+        class="glass-light rounded-3xl shadow-2xl p-6 mb-6 border border-amber-200/70 animate-slide-up">
+        <div class="flex items-center justify-between gap-3 mb-4 flex-wrap">
+            <div>
+                <h3 class="font-display font-bold text-gray-900 text-base flex items-center gap-2">
+                    <span>🛒 Order Cart</span>
+                    <span class="bg-brand-600 text-white text-xs font-bold px-2.5 py-0.5 rounded-full"
+                        x-text="cartSummary.total_quantity + ' ' + (cartSummary.total_quantity === 1 ? 'item' : 'items')"></span>
+                    <span class="text-xs font-semibold text-gray-500"
+                        x-text="'from ' + cartSummary.store_count + ' ' + (cartSummary.store_count === 1 ? 'store' : 'stores')"></span>
+                </h3>
+                <p class="text-xs text-gray-500 mt-0.5">All items below will be combined into one single order &amp; payment.</p>
+            </div>
+            <button type="button" @click="clearOrderCart()" :disabled="cartBusy"
+                class="text-xs font-semibold text-red-600 hover:text-red-800 px-3 py-1.5 rounded-lg border border-red-200 bg-red-50/70 hover:bg-red-50 transition-colors disabled:opacity-50">
+                Clear Cart
+            </button>
+        </div>
+
+        <div class="space-y-2.5 max-h-72 overflow-y-auto pr-1 mb-4">
+            <template x-for="item in cartItems" :key="item.id">
+                <div class="bg-white rounded-2xl p-3.5 border border-gray-200/80 flex items-start justify-between gap-3">
+                    <div class="flex items-start gap-3 min-w-0 flex-1">
+                        <template x-if="item.platform_logo_url">
+                            <img :src="item.platform_logo_url" :alt="item.platform_name"
+                                class="w-9 h-9 rounded-full object-contain bg-white border border-gray-200 p-1 flex-shrink-0">
+                        </template>
+                        <div class="min-w-0 flex-1">
+                            <div class="flex items-center gap-2 flex-wrap mb-0.5">
+                                <span class="text-[11px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-brand-50 text-brand-700 border border-brand-200"
+                                    x-text="item.platform_name"></span>
+                                <span class="text-[11px] text-gray-500 capitalize" x-text="item.size_tier + ' · ' + item.shipping_method"></span>
+                            </div>
+                            <p class="font-semibold text-gray-900 text-xs sm:text-sm truncate"
+                                x-text="item.product_name || item.product_url"></p>
+                            <p class="text-[11px] text-gray-500 mt-0.5">
+                                $<span x-text="parseFloat(item.estimated_product_price).toFixed(2)"></span> each
+                                <template x-if="item.requires_manual_quote">
+                                    <span class="ml-1.5 text-amber-700 font-semibold">(Manual Quote)</span>
+                                </template>
+                            </p>
+                        </div>
+                    </div>
+
+                    <div class="flex flex-col items-end gap-1.5 flex-shrink-0">
+                        <div class="inline-flex items-center border border-gray-200 rounded-lg bg-gray-50 overflow-hidden">
+                            <button type="button" @click="updateCartQty(item.id, item.quantity - 1)" :disabled="cartBusy"
+                                class="px-2 py-0.5 text-xs font-bold text-gray-700 hover:bg-gray-200">−</button>
+                            <span class="px-2 py-0.5 text-xs font-bold text-gray-900" x-text="item.quantity"></span>
+                            <button type="button" @click="updateCartQty(item.id, item.quantity + 1)" :disabled="cartBusy || item.quantity >= 100"
+                                class="px-2 py-0.5 text-xs font-bold text-gray-700 hover:bg-gray-200">+</button>
+                        </div>
+                        <div class="flex items-center gap-2">
+                            <span class="text-xs font-bold text-brand-700"
+                                x-text="item.requires_manual_quote ? 'Quote' : ('$' + parseFloat(item.item_total).toFixed(2))"></span>
+                            <button type="button" @click="removeCartItem(item.id)" :disabled="cartBusy"
+                                class="text-[11px] font-semibold text-red-600 hover:text-red-800">
+                                Remove
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            </template>
+        </div>
+
+        <div class="fee-card rounded-2xl p-3.5 mb-4 space-y-1 text-xs">
+            <div class="flex justify-between text-gray-600">
+                <span>Products Subtotal</span>
+                <span>$<span x-text="parseFloat(cartSummary.subtotal || 0).toFixed(2)"></span></span>
+            </div>
+            <div x-show="!cartSummary.requires_manual_quote" class="flex justify-between text-gray-600">
+                <span>Combined Service &amp; Handling Fees</span>
+                <span>$<span x-text="(parseFloat(cartSummary.tier_fee || 0) + parseFloat(cartSummary.size_fee || 0)).toFixed(2)"></span></span>
+            </div>
+            <div class="flex justify-between font-bold text-gray-900 text-sm pt-1.5 border-t border-brand-200">
+                <span x-text="cartSummary.requires_manual_quote ? 'Oversized Quote Required' : 'Combined Order Total'"></span>
+                <span class="text-brand-700"
+                    x-text="cartSummary.requires_manual_quote ? 'Manual Quote' : ('$' + parseFloat(cartSummary.total_charged || 0).toFixed(2))"></span>
+            </div>
+        </div>
+
+        <div class="flex flex-col sm:flex-row gap-2.5">
+            <button type="button" @click="step = 1; step1Error = ''; cartFeedback = ''"
+                class="flex-1 py-3 px-4 rounded-xl border-2 border-brand-600 bg-white hover:bg-brand-50 text-brand-700 font-bold text-xs transition-colors">
+                + Add From Another Store
+            </button>
+            <a href="{{ route('store.cart') }}"
+                class="py-3 px-4 rounded-xl border border-gray-200 bg-gray-50 hover:bg-gray-100 text-gray-700 font-bold text-xs flex items-center justify-center transition-colors">
+                View Full Cart →
+            </a>
+            <button type="button" @click="proceedToCheckoutFromCart()"
+                class="flex-1 btn-primary text-white py-3 px-4 rounded-xl font-bold text-xs flex items-center justify-center gap-1.5">
+                <span x-text="'Proceed to Checkout (' + cartSummary.total_quantity + ' ' + (cartSummary.total_quantity === 1 ? 'item' : 'items') + ') →'"></span>
+            </button>
+        </div>
     </div>
 
     <!-- Form Card -->
@@ -321,16 +419,37 @@
                 <div x-show="step1Error" x-text="step1Error"
                     class="text-red-600 text-sm text-center mb-4 bg-red-50 rounded-xl px-4 py-3"></div>
 
-                <!-- Next Button -->
-                <div class="flex gap-3">
-                    <button @click="step = 1"
-                        class="flex-1 py-4 rounded-2xl border-2 border-gray-200 text-gray-600 font-semibold hover:bg-gray-50 transition-colors">
+                <!-- Added to Cart Feedback -->
+                <div x-show="cartFeedback" x-transition
+                    class="bg-emerald-50 border border-emerald-200 rounded-xl px-4 py-3 mb-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 text-xs">
+                    <span class="text-emerald-800 font-semibold" x-text="'✓ ' + cartFeedback"></span>
+                    <div class="flex flex-wrap items-center gap-3">
+                        <button type="button" @click="step = 1; cartFeedback = ''" class="text-brand-700 font-bold hover:underline">
+                            + Pick Another Store
+                        </button>
+                        <a href="{{ route('store.cart') }}" class="text-brand-700 font-bold hover:underline">
+                            View Full Cart →
+                        </a>
+                        <button type="button" @click="proceedToCheckoutFromCart()" class="text-emerald-700 font-bold hover:underline">
+                            Checkout Now →
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Action Buttons -->
+                <div class="flex flex-col sm:flex-row gap-3">
+                    <button type="button" @click="step = 1"
+                        class="sm:w-28 py-4 rounded-2xl border-2 border-gray-200 text-gray-600 font-semibold hover:bg-gray-50 transition-colors">
                         ← Back
                     </button>
-                    <button @click="validateStep1()"
-                        class="flex-2 btn-primary text-white px-8 py-4 rounded-2xl font-bold flex items-center justify-center gap-2">
-                        Continue to Your Details
-                        <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <button type="button" @click="addToCart()" :disabled="cartBusy"
+                        class="flex-1 py-4 px-5 rounded-2xl border-2 border-brand-600 bg-white hover:bg-brand-50 text-brand-700 font-bold text-sm flex items-center justify-center gap-2 transition-colors disabled:opacity-50">
+                        <span x-text="cartBusy ? 'Adding...' : '🛒 Add to Cart'"></span>
+                    </button>
+                    <button type="button" @click="validateStep1()" :disabled="cartBusy"
+                        class="flex-1 btn-primary text-white px-6 py-4 rounded-2xl font-bold text-sm flex items-center justify-center gap-2 disabled:opacity-50">
+                        <span x-text="cartItems.length > 0 && !productUrl && !estimatedPrice ? 'Checkout Cart →' : 'Continue to Details'"></span>
+                        <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
                                 d="M17 8l4 4m0 0l-4 4m4-4H3" />
                         </svg>
@@ -437,36 +556,52 @@
 
                 <!-- Order Summary Card -->
                 <div class="bg-gray-50 rounded-2xl p-5 mb-6 space-y-3">
-                    <div class="flex items-start gap-3">
-                        <div class="w-10 h-10 bg-brand-100 rounded-xl flex items-center justify-center flex-shrink-0">
-                            <svg class="w-5 h-5 text-brand-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                    d="M20 7l-8-4-8 4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4" />
-                            </svg>
-                        </div>
-                        <div class="flex-1">
-                            <p class="font-semibold text-gray-800 text-sm"
-                                x-text="productName || 'Product from ' + productUrl"></p>
-                            <p class="text-gray-500 text-xs mt-0.5">Qty: <span x-text="quantity"></span> · <span
-                                    x-text="sizeTier" class="capitalize"></span> package</p>
-                        </div>
+                    <div class="space-y-2.5 max-h-64 overflow-y-auto pr-1">
+                        <template x-for="(item, idx) in getCheckoutItems()" :key="item.id || idx">
+                            <div class="flex items-start gap-3 pb-2.5 border-b border-gray-200/70 last:border-b-0 last:pb-0">
+                                <div class="w-10 h-10 bg-brand-100 rounded-xl flex items-center justify-center flex-shrink-0 overflow-hidden">
+                                    <template x-if="item.platform_logo_url">
+                                        <img :src="item.platform_logo_url" :alt="item.platform_name" class="w-full h-full object-contain bg-white p-1">
+                                    </template>
+                                    <template x-if="!item.platform_logo_url">
+                                        <svg class="w-5 h-5 text-brand-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                                d="M20 7l-8-4-8 4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4" />
+                                        </svg>
+                                    </template>
+                                </div>
+                                <div class="flex-1 min-w-0">
+                                    <div class="flex items-center gap-2 flex-wrap">
+                                        <span class="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-brand-50 text-brand-700 border border-brand-200"
+                                            x-text="item.platform_name || 'Store'"></span>
+                                        <span class="text-[11px] text-gray-500">
+                                            Qty: <span x-text="item.quantity"></span> · <span x-text="item.size_tier" class="capitalize"></span>
+                                        </span>
+                                    </div>
+                                    <p class="font-semibold text-gray-800 text-sm truncate mt-0.5"
+                                        x-text="item.product_name || ('Product from ' + item.product_url)"></p>
+                                </div>
+                                <span class="text-xs font-bold text-gray-700 whitespace-nowrap"
+                                    x-text="'$' + (parseFloat(item.estimated_product_price || 0) * parseInt(item.quantity || 1, 10)).toFixed(2)"></span>
+                            </div>
+                        </template>
                     </div>
                     <div class="border-t border-gray-200 pt-3 space-y-1.5">
                         <div class="flex justify-between text-sm text-gray-600">
-                            <span>Product subtotal</span>
-                            <span>$<span x-text="(estimatedPrice * quantity).toFixed(2)"></span></span>
+                            <span>Products subtotal</span>
+                            <span>$<span x-text="checkoutSummary().subtotal.toFixed(2)"></span></span>
                         </div>
                         <div class="flex justify-between text-sm text-gray-600">
                             <span>Service fee</span>
-                            <span>$<span x-text="computedTierFee.toFixed(2)"></span></span>
+                            <span>$<span x-text="checkoutSummary().tier_fee.toFixed(2)"></span></span>
                         </div>
-                        <div x-show="computedSizeFee > 0" class="flex justify-between text-sm text-gray-600">
+                        <div x-show="checkoutSummary().size_fee > 0" class="flex justify-between text-sm text-gray-600">
                             <span>Handling fee</span>
-                            <span>$<span x-text="computedSizeFee.toFixed(2)"></span></span>
+                            <span>$<span x-text="checkoutSummary().size_fee.toFixed(2)"></span></span>
                         </div>
                         <div class="flex justify-between font-bold text-gray-900 pt-1 border-t border-gray-200">
                             <span>Total Due Today</span>
-                            <span class="text-brand-700 text-lg">$<span x-text="computedTotal.toFixed(2)"></span></span>
+                            <span class="text-brand-700 text-lg">$<span x-text="checkoutSummary().total_charged.toFixed(2)"></span></span>
                         </div>
                     </div>
                     <div class="border-t border-gray-200 pt-3">
@@ -479,7 +614,7 @@
                 </div>
 
                 <!-- Oversized: no payment -->
-                <div x-show="sizeFeeRules[sizeTier]?.requires_manual_quote"
+                <div x-show="isOversizedOrder()"
                     class="bg-amber-50 border border-amber-200 rounded-2xl p-5 mb-6">
                     <div class="flex gap-3">
                         <svg class="w-6 h-6 text-amber-500 flex-shrink-0" fill="none" stroke="currentColor"
@@ -496,7 +631,7 @@
                 </div>
 
                 <!-- Payment Method Selection (Card vs Mobile Money) -->
-                <div x-show="!sizeFeeRules[sizeTier]?.requires_manual_quote" class="mb-6">
+                <div x-show="!isOversizedOrder()" class="mb-6">
                     <label class="block font-bold text-gray-800 text-sm mb-3">Select Payment Method</label>
                     <div class="grid grid-cols-2 gap-3">
                         <button type="button" @click="selectPaymentMethod('card')"
@@ -517,7 +652,7 @@
                 </div>
 
                 <!-- Mobile Money Notice -->
-                <div x-show="!sizeFeeRules[sizeTier]?.requires_manual_quote && paymentMethod === 'mobile_money'"
+                <div x-show="!isOversizedOrder() && paymentMethod === 'mobile_money'"
                     class="bg-amber-50/90 border border-amber-200 rounded-2xl p-5 mb-6 animate-fade-in">
                     <div class="flex items-start gap-3">
                         <div class="w-10 h-10 bg-amber-100/80 rounded-xl flex items-center justify-center flex-shrink-0 text-amber-700 font-bold text-xl">
@@ -533,7 +668,7 @@
                 </div>
 
                 <!-- Scan Card & Card Info Section -->
-                <div x-show="!sizeFeeRules[sizeTier]?.requires_manual_quote && paymentMethod === 'card'"
+                <div x-show="!isOversizedOrder() && paymentMethod === 'card'"
                     class="bg-gray-50 rounded-2xl p-6 mb-6 border border-gray-200/60">
                     <h3 class="font-bold text-gray-800 text-sm mb-2 flex items-center gap-1.5">
                         💳 Card Payment Details
@@ -664,12 +799,12 @@
                             <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" />
                             <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.4 0 0 5.4 0 12h4z" />
                         </svg>
-                        <template x-if="sizeFeeRules[sizeTier]?.requires_manual_quote">
+                        <template x-if="isOversizedOrder()">
                             <span x-text="submitting ? 'Submitting...' : 'Submit for Quote'"></span>
                         </template>
-                        <template x-if="!sizeFeeRules[sizeTier]?.requires_manual_quote">
+                        <template x-if="!isOversizedOrder()">
                             <span
-                                x-text="submitting ? 'Processing...' : (paymentMethod === 'mobile_money' ? 'Complete Order for Processing' : 'Pay $' + computedTotal.toFixed(2) + ' Securely')"></span>
+                                x-text="submitting ? 'Processing...' : (paymentMethod === 'mobile_money' ? 'Complete Order for Processing' : 'Pay $' + checkoutSummary().total_charged.toFixed(2) + ' Securely')"></span>
                         </template>
                     </button>
                 </div>
@@ -851,7 +986,7 @@
 </div>
 
 <script>
-    function orderWizard(feeRules, sizeFeeRules, platforms) {
+    function orderWizard(feeRules, sizeFeeRules, platforms, initialCart = null) {
         return {
             // Navigation
             step: 1,
@@ -859,6 +994,21 @@
             platforms,
             selectedPlatformId: null,
             authToken: null,
+
+            // Order Cart state
+            cartItems: initialCart?.items || [],
+            cartSummary: initialCart?.summary || {
+                item_count: 0,
+                store_count: 0,
+                total_quantity: 0,
+                requires_manual_quote: false,
+                subtotal: 0,
+                tier_fee: 0,
+                size_fee: 0,
+                total_charged: 0,
+            },
+            cartBusy: false,
+            cartFeedback: '',
 
             selectPlatform(platform) {
                 this.selectedPlatformId = platform.id;
@@ -1242,15 +1392,221 @@
                 this.computedTotal = Math.round((price * qty + this.computedTierFee + this.computedSizeFee) * 100) / 100;
             },
 
-            // ── Validation ─────────────────────────────────────────────────────────
+            // ── Order Cart & Validation ────────────────────────────────────────────
 
-            validateStep1() {
+            validateProductFields() {
                 this.step1Error = '';
+                if (!this.selectedPlatformId) return this.step1Error = 'Please select a partner store first.';
                 if (!this.productUrl) return this.step1Error = 'Please enter a product URL.';
                 if (!this.estimatedPrice || this.estimatedPrice <= 0) return this.step1Error = 'Please enter the product price.';
                 if (!this.sizeTier) return this.step1Error = 'Please select a package size.';
                 if (!this.shippingMethod) return this.step1Error = 'Please select a shipping method.';
                 if (!this.quantity || this.quantity < 1) return this.step1Error = 'Quantity must be at least 1.';
+                return '';
+            },
+
+            resetProductFields() {
+                this.productUrl = '';
+                this.productName = '';
+                this.productImageUrl = '';
+                this.estimatedPrice = '';
+                this.quantity = 1;
+                this.sizeTier = '';
+                this.shippingMethod = '';
+                this.productWeight = '';
+                this.productFetchResult = null;
+                this.computedTierFee = 0;
+                this.computedSizeFee = 0;
+                this.computedTotal = 0;
+            },
+
+            applyCartResponse(data) {
+                this.cartItems = data.items || [];
+                this.cartSummary = data.summary || {
+                    item_count: 0,
+                    store_count: 0,
+                    total_quantity: 0,
+                    requires_manual_quote: false,
+                    subtotal: 0,
+                    tier_fee: 0,
+                    size_fee: 0,
+                    total_charged: 0,
+                };
+                if (typeof window.updateNavCartCount === 'function') {
+                    window.updateNavCartCount(data.cart_count ?? this.cartSummary.total_quantity ?? 0);
+                }
+            },
+
+            async addToCart(silent = false) {
+                if (this.validateProductFields() !== '') return false;
+                this.cartBusy = true;
+                this.cartFeedback = '';
+
+                try {
+                    const res = await fetch('{{ route("order.cart.add") }}', {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            'Accept': 'application/json',
+                            'X-CSRF-TOKEN': document.querySelector('meta[name="csrf-token"]').content,
+                        },
+                        body: JSON.stringify({
+                            platform_id: this.selectedPlatformId,
+                            product_url: this.productUrl,
+                            product_name: this.productName || null,
+                            product_image_url: this.productImageUrl || null,
+                            estimated_product_price: this.estimatedPrice,
+                            size_tier: this.sizeTier,
+                            shipping_method: this.shippingMethod,
+                            product_weight: this.productWeight ? parseFloat(this.productWeight) : null,
+                            quantity: this.quantity,
+                        }),
+                    });
+                    const data = await res.json();
+                    if (!res.ok || !data.success) {
+                        throw new Error(data.error || data.message || 'Could not add item to order cart.');
+                    }
+
+                    this.applyCartResponse(data);
+                    this.resetProductFields();
+                    if (!silent) {
+                        this.cartFeedback = data.message || 'Added to your order cart!';
+                    }
+                    return true;
+                } catch (err) {
+                    this.step1Error = err.message;
+                    return false;
+                } finally {
+                    this.cartBusy = false;
+                }
+            },
+
+            async updateCartQty(id, newQty) {
+                this.cartBusy = true;
+                try {
+                    const res = await fetch('{{ route("order.cart.update") }}', {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            'Accept': 'application/json',
+                            'X-CSRF-TOKEN': document.querySelector('meta[name="csrf-token"]').content,
+                        },
+                        body: JSON.stringify({ id, quantity: Math.max(0, parseInt(newQty || 0, 10)) }),
+                    });
+                    const data = await res.json();
+                    if (res.ok && data.success) {
+                        this.applyCartResponse(data);
+                    }
+                } catch {}
+                this.cartBusy = false;
+            },
+
+            async removeCartItem(id) {
+                this.cartBusy = true;
+                try {
+                    const res = await fetch('{{ route("order.cart.remove") }}', {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            'Accept': 'application/json',
+                            'X-CSRF-TOKEN': document.querySelector('meta[name="csrf-token"]').content,
+                        },
+                        body: JSON.stringify({ id }),
+                    });
+                    const data = await res.json();
+                    if (res.ok && data.success) {
+                        this.applyCartResponse(data);
+                    }
+                } catch {}
+                this.cartBusy = false;
+            },
+
+            async clearOrderCart() {
+                this.cartBusy = true;
+                this.cartFeedback = '';
+                try {
+                    const res = await fetch('{{ route("order.cart.clear") }}', {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            'Accept': 'application/json',
+                            'X-CSRF-TOKEN': document.querySelector('meta[name="csrf-token"]').content,
+                        },
+                    });
+                    const data = await res.json();
+                    if (res.ok && data.success) {
+                        this.applyCartResponse(data);
+                    }
+                } catch {}
+                this.cartBusy = false;
+            },
+
+            proceedToCheckoutFromCart() {
+                if (this.cartItems.length === 0) return;
+                this.step1Error = '';
+                this.cartFeedback = '';
+                this.step = 3;
+            },
+
+            getCheckoutItems() {
+                if (this.cartItems.length > 0) {
+                    return this.cartItems;
+                }
+                const platform = this.getSelectedPlatform();
+                return [{
+                    platform_id: this.selectedPlatformId,
+                    platform_name: platform?.name || 'Store',
+                    platform_logo_url: platform?.logo_url || (platform?.logo ? '/media?file=/' + platform.logo : null),
+                    product_url: this.productUrl,
+                    product_name: this.productName || null,
+                    product_image_url: this.productImageUrl || null,
+                    estimated_product_price: parseFloat(this.estimatedPrice || 0),
+                    size_tier: this.sizeTier,
+                    shipping_method: this.shippingMethod,
+                    product_weight: this.productWeight ? parseFloat(this.productWeight) : null,
+                    quantity: parseInt(this.quantity || 1, 10),
+                }];
+            },
+
+            checkoutSummary() {
+                if (this.cartItems.length > 0) {
+                    return {
+                        subtotal: parseFloat(this.cartSummary.subtotal || 0),
+                        tier_fee: parseFloat(this.cartSummary.tier_fee || 0),
+                        size_fee: parseFloat(this.cartSummary.size_fee || 0),
+                        total_charged: parseFloat(this.cartSummary.total_charged || 0),
+                        requires_manual_quote: Boolean(this.cartSummary.requires_manual_quote),
+                    };
+                }
+                const price = parseFloat(this.estimatedPrice || 0);
+                const qty = parseInt(this.quantity || 1, 10);
+                return {
+                    subtotal: Math.round(price * qty * 100) / 100,
+                    tier_fee: parseFloat(this.computedTierFee || 0),
+                    size_fee: parseFloat(this.computedSizeFee || 0),
+                    total_charged: parseFloat(this.computedTotal || 0),
+                    requires_manual_quote: Boolean(this.sizeFeeRules[this.sizeTier]?.requires_manual_quote),
+                };
+            },
+
+            isOversizedOrder() {
+                return this.checkoutSummary().requires_manual_quote;
+            },
+
+            async validateStep1() {
+                if (this.cartItems.length > 0 && !this.productUrl && !this.estimatedPrice) {
+                    this.step1Error = '';
+                    this.step = 3;
+                    return;
+                }
+
+                if (this.validateProductFields() !== '') return;
+
+                if (this.cartItems.length > 0) {
+                    const added = await this.addToCart(true);
+                    if (!added) return;
+                }
+
                 this.step = 3;
             },
 
@@ -1266,7 +1622,7 @@
                 this.step = 4;
 
                 // Initiate scan if not manual quote
-                if (!this.sizeFeeRules[this.sizeTier]?.requires_manual_quote) {
+                if (!this.isOversizedOrder()) {
                     this.initiateCardScan();
                 }
             },
@@ -1277,10 +1633,36 @@
                 this.submitting = true;
                 this.paymentError = '';
 
-                const isManualQuote = this.sizeFeeRules[this.sizeTier]?.requires_manual_quote;
+                const isManualQuote = this.isOversizedOrder();
+                const usingCart = this.cartItems.length > 0;
 
                 // Define base payload
-                const payload = {
+                const payload = usingCart ? {
+                    use_cart: true,
+                    items: this.cartItems.map(i => ({
+                        platform_id: i.platform_id,
+                        product_url: i.product_url,
+                        product_name: i.product_name || null,
+                        product_image_url: i.product_image_url || null,
+                        estimated_product_price: i.estimated_product_price,
+                        size_tier: i.size_tier,
+                        shipping_method: i.shipping_method,
+                        product_weight: i.product_weight || null,
+                        quantity: i.quantity,
+                    })),
+                    customer_name: this.customerName,
+                    customer_email: this.customerEmail,
+                    customer_phone: this.customerPhone,
+                    shipping_address: {
+                        line1: this.addressLine1,
+                        line2: this.addressLine2 || null,
+                        city: this.city,
+                        state: this.state || null,
+                        postal_code: this.postalCode,
+                        country: this.country,
+                    },
+                    customer_notes: this.customerNotes || null,
+                } : {
                     platform_id: this.selectedPlatformId,
                     product_url: this.productUrl,
                     product_name: this.productName || null,

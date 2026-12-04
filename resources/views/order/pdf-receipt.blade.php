@@ -61,21 +61,39 @@
             <thead>
                 <tr>
                     <th>Item</th>
-                    <th>Platform</th>
+                    <th>Store / Platform</th>
                     <th>Qty</th>
-                    <th>Est. Price</th>
+                    <th>Unit Price</th>
+                    <th>Subtotal</th>
                 </tr>
             </thead>
             <tbody>
-                <tr>
-                    <td>
-                        {{ $order->product_name ?? 'Custom Product' }}<br>
-                        <a href="{{ $order->product_url }}" style="font-size: 11px; color: #047857;">Original Link</a>
-                    </td>
-                    <td>{{ ucfirst($order->source_platform) }}</td>
-                    <td>{{ $order->quantity }}</td>
-                    <td>${{ number_format($order->estimated_product_price, 2) }}</td>
-                </tr>
+                @if($order->items->isNotEmpty())
+                    @foreach($order->items as $item)
+                        <tr>
+                            <td>
+                                {{ $item->product_name ?? 'Custom Product' }}<br>
+                                <span style="font-size: 11px; color: #6b7280;">{{ ucfirst($item->size_tier) }} &bull; {{ $item->shipping_method ?? 'Standard' }}</span><br>
+                                <a href="{{ $item->product_url }}" style="font-size: 11px; color: #047857;">Original Link</a>
+                            </td>
+                            <td>{{ $item->platform?->name ?? ucfirst($item->source_platform) }}</td>
+                            <td>{{ $item->quantity }}</td>
+                            <td>${{ number_format((float) $item->estimated_product_price, 2) }}</td>
+                            <td>${{ number_format((float) $item->subtotal, 2) }}</td>
+                        </tr>
+                    @endforeach
+                @else
+                    <tr>
+                        <td>
+                            {{ $order->product_name ?? 'Custom Product' }}<br>
+                            <a href="{{ $order->product_url }}" style="font-size: 11px; color: #047857;">Original Link</a>
+                        </td>
+                        <td>{{ $order->platform?->name ?? ucfirst($order->source_platform) }}</td>
+                        <td>{{ $order->quantity }}</td>
+                        <td>${{ number_format((float) $order->estimated_product_price, 2) }}</td>
+                        <td>${{ number_format((float) ($order->estimated_product_price * $order->quantity), 2) }}</td>
+                    </tr>
+                @endif
             </tbody>
         </table>
 
@@ -89,10 +107,15 @@
                 @endif
             </div>
             <div class="col-half right">
+                @php
+                    $itemsSubtotal = $order->items->isNotEmpty()
+                        ? (float) $order->items->sum('subtotal')
+                        : (float) ($order->estimated_product_price * $order->quantity);
+                @endphp
                 <table class="totals-table">
                     <tr>
                         <td class="label">Product Subtotal (Est.)</td>
-                        <td>${{ number_format($order->estimated_product_price * $order->quantity, 2) }}</td>
+                        <td>${{ number_format($itemsSubtotal, 2) }}</td>
                     </tr>
                     <tr>
                         <td class="label">Service Fee</td>

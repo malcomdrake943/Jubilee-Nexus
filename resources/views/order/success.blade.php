@@ -12,25 +12,47 @@
         @if($order)
             @php
                 $displayOrders = ($orders ?? collect())->isNotEmpty() ? $orders : collect([$order]);
-                $combinedTotal = (float) $displayOrders->sum('total_charged');
+                $paidOrders = $displayOrders->where('status', '!=', 'under_review');
+                $underReviewOrders = $displayOrders->where('status', 'under_review');
+                $combinedTotal = $paidOrders->isNotEmpty() ? (float) $paidOrders->sum('total_charged') : (float) $displayOrders->sum('total_charged');
             @endphp
             <div class="flex flex-wrap justify-center gap-2 mb-4">
                 @foreach($displayOrders as $ord)
                     <div class="inline-block bg-brand-50 border border-brand-200 rounded-xl px-4 py-2">
                         <p class="text-brand-700 font-bold text-base">{{ $ord->order_number }}</p>
-                        @if($displayOrders->count() > 1 && $ord->product_name)
+                        @if($ord->items->count() > 1)
+                            @php
+                                $storeCount = max(1, $ord->items->pluck('platform_id')->filter()->unique()->count());
+                            @endphp
+                            <p class="text-[11px] text-gray-600 font-medium mt-0.5">
+                                {{ $ord->items->count() }} items across {{ $storeCount }} {{ \Illuminate\Support\Str::plural('store', $storeCount) }}
+                            </p>
+                        @elseif($displayOrders->count() > 1 && $ord->product_name)
                             <p class="text-[11px] text-gray-500 max-w-[160px] truncate">{{ $ord->product_name }} (×{{ $ord->quantity }})</p>
+                        @endif
+                        @if($ord->status === 'under_review')
+                            <span class="inline-block mt-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800">Manual Quote Pending</span>
                         @endif
                     </div>
                 @endforeach
             </div>
-            @if(str_starts_with($order->stripe_payment_intent_id ?? '', 'momo_'))
+            @if($underReviewOrders->isNotEmpty() && $paidOrders->isEmpty())
+                <p class="text-gray-600 mb-2">Your manual quote request has been submitted for review.</p>
+                <div class="bg-amber-50 border border-amber-200 rounded-2xl p-4 mb-4 text-xs text-amber-900 text-left">
+                    <strong>Oversized / Custom Quote:</strong> Our team will review your oversized item details and email you an exact shipping &amp; handling quote before processing payment.
+                </div>
+            @elseif(str_starts_with($order->stripe_payment_intent_id ?? '', 'momo_'))
                 <p class="text-gray-600 mb-2">Order of <span class="font-bold text-gray-900">${{ number_format($combinedTotal, 2) }}</span> submitted.</p>
                 <div class="bg-amber-50 border border-amber-200 rounded-2xl p-4 mb-4 text-xs text-amber-900 text-left">
                     <strong>Mobile Money Note:</strong> Please contact customer support at <strong>{{ config('app.support_phone', '+1 (800) 555-0199') }}</strong> to finalize your Mobile Money payment details if you haven't already.
                 </div>
             @else
                 <p class="text-gray-600 mb-2">Payment of <span class="font-bold text-gray-900">${{ number_format($combinedTotal, 2) }}</span> received.</p>
+            @endif
+            @if($underReviewOrders->isNotEmpty() && $paidOrders->isNotEmpty())
+                <div class="bg-amber-50 border border-amber-200 rounded-2xl p-4 mb-4 text-xs text-amber-900 text-left">
+                    <strong>Manual Quote Item Included:</strong> Your store items were processed (${{ number_format($combinedTotal, 2) }}), and your custom link order ({{ $underReviewOrders->pluck('order_number')->join(', ') }}) has been saved under review for a manual oversized shipping quote.
+                </div>
             @endif
         @endif
         <p class="text-gray-500 text-sm mb-8">We've sent a confirmation email with your magic tracking link. Check your inbox at <strong>{{ $order?->customer_email }}</strong>.</p>

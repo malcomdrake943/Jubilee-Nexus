@@ -21,7 +21,9 @@ Route::get('/about', [AboutController::class, 'index'])->name('about');
 Route::get('/contact', [ContactController::class, 'index'])->name('contact');
 Route::post('/contact', [ContactController::class, 'submit'])->name('contact.submit');
 
-// ── E-Commerce Store (CJdropshipping) ─────────────────────────────────────────
+// ── E-Commerce Store & Unified Cart ──────────────────────────────────────────
+Route::get('/cart', [StoreController::class, 'cart'])->name('cart');
+
 Route::prefix('store')->name('store.')->group(function () {
     Route::get('/', [StoreController::class, 'index'])->name('index');
     Route::get('/cart', [StoreController::class, 'cart'])->name('cart');
@@ -32,6 +34,7 @@ Route::prefix('store')->name('store.')->group(function () {
     Route::post('/cart/shipping', [StoreController::class, 'calculateCartShipping'])->name('cart.shipping');
     Route::post('/cart/checkout/card', [StoreController::class, 'processCartCardCheckout'])->name('cart.checkout.card');
     Route::post('/cart/checkout/mobile-money', [StoreController::class, 'processCartMobileMoneyCheckout'])->name('cart.checkout.mobile-money');
+    Route::post('/cart/checkout/quote', [StoreController::class, 'processCartQuoteCheckout'])->name('cart.checkout.quote');
     Route::get('/products/{storeProduct}', [StoreController::class, 'show'])->name('show');
     Route::post('/shipping', [StoreController::class, 'calculateShipping'])->name('shipping');
     Route::post('/checkout/card', [StoreController::class, 'processCardCheckout'])->name('checkout.card');
@@ -56,6 +59,12 @@ Route::prefix('order')->name('order.')->group(function () {
 
     // Step 1: Server-side fee calculation
     Route::post('/calculate-fees', [OrderController::class, 'calculateFees'])->name('calculate-fees');
+
+    // Order Cart (multi-store multi-item orders)
+    Route::post('/cart/add', [OrderController::class, 'addToCart'])->name('cart.add');
+    Route::post('/cart/update', [OrderController::class, 'updateCart'])->name('cart.update');
+    Route::post('/cart/remove', [OrderController::class, 'removeFromCart'])->name('cart.remove');
+    Route::post('/cart/clear', [OrderController::class, 'clearCart'])->name('cart.clear');
 
     // Step 3: Create Stripe Checkout Session
     Route::post('/create-session', [OrderController::class, 'createSession'])->name('create-session');
