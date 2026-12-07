@@ -892,7 +892,11 @@ class CjDropshippingService
         }
 
         $now = microtime(true) * 1_000_000;
-        $sharedLast = (float) Cache::store('file')->get('cj_api_last_request_micro', 0.0);
+        try {
+            $sharedLast = (float) Cache::get('cj_api_last_request_micro', 0.0);
+        } catch (\Throwable) {
+            $sharedLast = 0.0;
+        }
         $lastRequest = max(self::$lastRequestAtMicro, $sharedLast);
 
         if ($lastRequest > 0.0) {
@@ -909,7 +913,16 @@ class CjDropshippingService
     {
         $now = microtime(true) * 1_000_000;
         self::$lastRequestAtMicro = $now;
-        Cache::store('file')->put('cj_api_last_request_micro', $now, 60);
+
+        if (app()->runningUnitTests()) {
+            return;
+        }
+
+        try {
+            Cache::put('cj_api_last_request_micro', $now, 60);
+        } catch (\Throwable) {
+            // Best-effort cross-worker throttle; in-process static timestamp still applies.
+        }
     }
 
     private function isRateLimitedResponse(\Illuminate\Http\Client\Response $response): bool
