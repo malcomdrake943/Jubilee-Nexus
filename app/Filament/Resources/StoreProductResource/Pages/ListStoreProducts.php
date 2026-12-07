@@ -11,6 +11,7 @@ use Filament\Actions;
 use Filament\Forms;
 use Filament\Notifications\Notification;
 use Filament\Resources\Pages\ListRecords;
+use Livewire\Attributes\On;
 
 class ListStoreProducts extends ListRecords
 {
@@ -21,6 +22,12 @@ class ListStoreProducts extends ListRecords
         return [
             CjImportProgressWidget::class,
         ];
+    }
+
+    #[On('cj-import-completed')]
+    public function handleCjImportCompleted(): void
+    {
+        $this->resetTable();
     }
 
     protected function getHeaderActions(): array
@@ -47,6 +54,8 @@ class ListStoreProducts extends ListRecords
                             trim($data['cj_pid']),
                             (float) $data['markup_percent']
                         );
+
+                        $this->resetTable();
 
                         Notification::make()
                             ->title('Product Imported')

@@ -1040,4 +1040,50 @@ class CjStoreIntegrationTest extends TestCase
         (new ImportCjProductChunkJob($batch->id, ['SHOULD-NOT-RUN']))->handle(app(CjDropshippingService::class));
         Http::assertNothingSent();
     }
+
+    public function test_import_progress_widget_reloads_page_once_when_active_batch_completes(): void
+    {
+        $batch = CjImportBatch::create([
+            'status'          => 'processing',
+            'markup_percent'  => 25,
+            'duplicate_mode'  => CjImportBatch::MODE_SKIP,
+            'total_products'  => 2,
+            'processed_count' => 1,
+            'imported_count'  => 1,
+        ]);
+
+        $widget = Livewire::test(CjImportProgressWidget::class)
+            ->assertSet('wasActive', true);
+
+        $this->assertStringNotContainsString(
+            'window.location.reload()',
+            json_encode($widget->effects['xjs'] ?? [])
+        );
+
+        $batch->update([
+            'status'          => 'completed',
+            'processed_count' => 2,
+            'imported_count'  => 2,
+            'finished_at'     => now(),
+        ]);
+
+        $widget->call('$refresh')
+            ->assertSet('wasActive', false)
+            ->assertDispatched('cj-import-completed');
+
+        $this->assertStringContainsString(
+            'window.location.reload()',
+            json_encode($widget->effects['xjs'] ?? [])
+        );
+
+        // A freshly mounted widget after completion must not reload in a loop
+        $freshMount = Livewire::test(CjImportProgressWidget::class)
+            ->assertSet('wasActive', false)
+            ->assertNotDispatched('cj-import-completed');
+
+        $this->assertStringNotContainsString(
+            'window.location.reload()',
+            json_encode($freshMount->effects['xjs'] ?? [])
+        );
+    }
 }

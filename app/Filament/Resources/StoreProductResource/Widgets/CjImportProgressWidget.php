@@ -39,6 +39,7 @@ class CjImportProgressWidget extends Widget
 
         $this->wasActive = false;
         $this->dispatch('$refresh')->to(ListStoreProducts::class);
+        $this->dispatch('cj-import-completed');
 
         Notification::make()
             ->title('CJ Bulk Import Cancelled')
@@ -67,6 +68,11 @@ class CjImportProgressWidget extends Widget
         } elseif ($this->wasActive) {
             $this->wasActive = false;
             $this->dispatch('$refresh')->to(ListStoreProducts::class);
+            $this->dispatch('cj-import-completed');
+
+            if ($batch->status === 'completed') {
+                $this->js('setTimeout(() => window.location.reload(), 600);');
+            }
         }
 
         return [
