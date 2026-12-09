@@ -122,6 +122,34 @@ class StoreProduct extends Model
         return $baseUrl . '/media?file=/' . $cleanPath;
     }
 
+    public function getFormattedDescriptionAttribute(): string
+    {
+        $raw = (string) ($this->description ?? '');
+        if ($raw === '') {
+            return '';
+        }
+
+        // Remove inline script/style blocks before converting block elements to line breaks.
+        $text = preg_replace('/<(script|style)\b[^>]*>.*?<\/\1>/is', '', $raw) ?? $raw;
+        $text = preg_replace('/<li\b[^>]*>/i', "\n• ", $text) ?? $text;
+        $text = preg_replace('/<(br|hr)\b[^>]*\/?>/i', "\n", $text) ?? $text;
+        $text = preg_replace('/<\/(p|div|li|tr|h[1-6]|section|article|blockquote|ul|ol)>/i', "\n", $text) ?? $text;
+        $text = strip_tags($text);
+        $text = html_entity_decode($text, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+
+        // Strip raw embedded media URLs that CJ often injects inline (videos/images).
+        $text = preg_replace('/https?:\/\/[^\s<>"\']*?(?:\/(?:video|image)\/upload\/[^\s<>"\']*|\.(?:mp4|webm|mov|m3u8|jpg|jpeg|png|gif|webp|svg)(?:\?[^\s<>"\']*)?)/i', '', $text) ?? $text;
+
+        $text = str_replace(["\r\n", "\r", "\xc2\xa0"], ["\n", "\n", ' '], $text);
+        $lines = array_map(
+            static fn (string $line): string => trim((string) preg_replace('/[ \t]+/', ' ', $line)),
+            explode("\n", $text)
+        );
+        $text = trim(implode("\n", $lines));
+
+        return preg_replace("/\n{3,}/", "\n\n", $text) ?? $text;
+    }
+
     public static function calculateRetailPrice(float $cost, ?float $markupPercent = null): float
     {
         $markup = $markupPercent ?? (float) (Setting::get('cj_markup_percent') ?? config('services.cjdropshipping.markup_percent', 25));

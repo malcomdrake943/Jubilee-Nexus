@@ -1086,4 +1086,30 @@ class CjStoreIntegrationTest extends TestCase
             json_encode($freshMount->effects['xjs'] ?? [])
         );
     }
+
+    public function test_store_product_page_formats_cj_description_and_prevents_overflow(): void
+    {
+        $product = StoreProduct::create([
+            'cj_pid'        => 'PID-DESC-1',
+            'cj_vid'        => 'VID-DESC-1',
+            'name'          => '2 In 1 Dog And Cat Bed',
+            'category_name' => 'Pets',
+            'description'   => '<p>Overview:</p><p>100% New design and high quality</p><p>1x Pet bed</p><video>https://res.cloudinary.com/dpshhvh8s/video/upload/v1730515589/ea652b9999999999.mp4</video>',
+            'cj_cost_price' => 5.00,
+            'retail_price'  => 9.29,
+            'is_active'     => true,
+        ]);
+
+        $this->assertSame(
+            "Overview:\n100% New design and high quality\n1x Pet bed",
+            $product->formatted_description
+        );
+
+        $this->get(route('store.show', $product))
+            ->assertOk()
+            ->assertSee('overflow-wrap: anywhere', false)
+            ->assertSee('Overview:')
+            ->assertSee('1x Pet bed')
+            ->assertDontSee('https://res.cloudinary.com/dpshhvh8s/video/upload');
+    }
 }

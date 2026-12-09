@@ -1,7 +1,7 @@
 @extends('layouts.app')
 
 @section('title', $storeProduct->name)
-@section('meta_description', Str::limit(strip_tags((string) $storeProduct->description), 150))
+@section('meta_description', Str::limit(preg_replace('/\s+/', ' ', $storeProduct->formatted_description), 150))
 
 @section('content')
 <script src="https://cdnjs.cloudflare.com/ajax/libs/crypto-js/4.1.1/crypto-js.min.js" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
@@ -46,7 +46,7 @@
         <div class="grid grid-cols-1 lg:grid-cols-2 gap-8 items-start">
 
             <!-- Product Gallery -->
-            <div>
+            <div class="min-w-0">
                 <div class="aspect-square bg-white rounded-2xl border border-gray-100 shadow-sm flex items-center justify-center p-6 overflow-hidden mb-3">
                     <template x-if="activeImage">
                         <img :src="activeImage" alt="{{ $storeProduct->name }}" class="w-full h-full object-contain">
@@ -68,18 +68,21 @@
                     </div>
                 @endif
 
-                @if($storeProduct->description)
-                    <div class="mt-6 bg-white/70 rounded-2xl p-5 border border-gray-200/70">
+                @php
+                    $formattedDescription = $storeProduct->formatted_description;
+                @endphp
+                @if($formattedDescription !== '')
+                    <div class="mt-6 bg-white/70 rounded-2xl p-5 border border-gray-200/70 overflow-hidden">
                         <h3 class="font-display font-bold text-gray-900 text-sm mb-2">Product Details</h3>
-                        <div class="text-xs text-gray-600 leading-relaxed prose prose-sm max-w-none">
-                            {!! nl2br(e(strip_tags((string) $storeProduct->description))) !!}
+                        <div class="text-xs text-gray-600 leading-relaxed break-words max-w-full" style="overflow-wrap: anywhere; word-break: break-word;">
+                            {!! nl2br(e($formattedDescription)) !!}
                         </div>
                     </div>
                 @endif
             </div>
 
             <!-- Configuration & Checkout Form -->
-            <div class="space-y-6">
+            <div class="min-w-0 space-y-6">
                 <div>
                     @if($storeProduct->category_name)
                         <span class="inline-block bg-brand-50 text-brand-700 text-xs font-bold uppercase tracking-wider px-3 py-1 rounded-full border border-brand-200 mb-2">
